@@ -1,0 +1,1295 @@
+"use client";
+
+import { useState, useEffect, useRef } from "react";
+import { auth, db } from "@/lib/firebase";
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  User,
+} from "firebase/auth";
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  onSnapshot,
+  increment,
+  runTransaction,
+  addDoc,
+  query,
+  orderBy,
+  limit,
+  serverTimestamp,
+} from "firebase/firestore";
+
+interface UserProfile {
+  uid: string;
+  email: string;
+  balance: number;
+  savingsBalance: number;
+  loanDebt: number;
+  isAdmin: boolean;
+  frozen?: boolean;
+  portfolio?: Record<string, number>;
+}
+
+interface CandlePoint {
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+
+interface MarketAsset {
+  id: string;
+  symbol: string;
+  name: string;
+  price: number;
+  history?: CandlePoint[];
+}
+
+interface ChoreItem {
+  id: string;
+  title: string;
+  reward: number;
+  status: "open" | "pending";
+  claimedByUid?: string;
+  claimedByEmail?: string;
+}
+
+interface TxLog {
+  id: string;
+  text: string;
+  createdAt?: { seconds: number };
+}
+
+function makeSeedHistory(startPrice: number): CandlePoint[] {
+  const pts: CandlePoint[] = [];
+  let cur = Math.max(0.01, startPrice);
+  for (let i = 0; i < 24; i++) {
+    const pct = (Math.random() - 0.48) * 0.04;
+    const next = Math.max(0.01, Number((cur * (1 + pct)).toFixed(2)));
+    const high = Math.max(cur, next) * (1 + Math.random() * 0.015);
+    const low = Math.max(0.01, Math.min(cur, next) * (1 - Math.random() * 0.015));
+    pts.push({
+      o: cur,
+      h: Number(high.toFixed(2)),
+      l: Number(low.toFixed(2)),
+      c: next,
+    });
+    cur = next;
+  }
+  if (pts.length > 0) {
+    pts[pts.length - 1].c = startPrice;
+    pts[pts.length - 1].h = Math.max(pts[pts.length - 1].h, startPrice);
+    pts[pts.length - 1].l = Math.min(pts[pts.length - 1].l, startPrice);
+  }
+  return pts;
+}
+
+function AssetChart({
+  history,
+  mode,
+}: {
+  history: CandlePoint[];
+  mode: "line" | "candles";
+}) {
+  if (!history || history.length === 0) {
+    return (
+      <div className="h-28 flex items-center justify-center text-xs opacity-50 border border-white/10 rounded bg-black/30">
+        Waiting for chart ticks...
+      </div>
+    );
+  }
+
+  const width = 520;
+  const height = 112;
+  const padX = 8;
+  const padY = 10;
+
+  const lows = history.map((d) => d.l);
+  const highs = history.map((d) => d.h);
+  const minVal = Math.min(...lows);
+  const maxVal = Math.max(...highs);
+  const span = Math.max(0.01, maxVal - minVal);
+
+  const scaleY = (val: number) =>
+    height - padY - ((val - minVal) / span) * (height - padY * 2);
+
+  const stepX = (width - padX * 2) / Math.max(1, history.length - 1);
+  const firstClose = history[0].c;
+  const lastClose = history[history.length - 1].c;
+  const trendingUp = lastClose >= firstClose;
+
+  if (mode === "line") {
+    const points = history
+      .map((d, idx) => `${padX + idx * stepX},${scaleY(d.c)}`)
+      .join(" ");
+
+    return (
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-28 border border-white/10 rounded bg-black/40"
+      >
+        <polyline
+          fill="none"
+          stroke={trendingUp ? "#10b981" : "#f43f5e"}
+          strokeWidth="2.2"
+          points={points}
+        />
+      </svg>
+    );
+  }
+
+  const candleSlot = (width - padX * 2) / history.length;
+  const bodyWidth = Math.max(3, candleSlot * 0.62);
+
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      className="w-full h-28 border border-white/10 rounded bg-black/40"
+    >
+      {history.map((c, idx) => {
+        const cx = padX + idx * candleSlot + candleSlot / 2;
+        const isBull = c.c >= c.o;
+        const color = isBull ? "#10b981" : "#f43f5e";
+        const topBody = scaleY(Math.max(c.o, c.c));
+        const botBody = scaleY(Math.min(c.o, c.c));
+        const bodyH = Math.max(2, botBody - topBody);
+
+        return (
+          <g key={idx}>
+            <line
+              x1={cx}
+              y1={scaleY(c.h)}
+              x2={cx}
+              y2={scaleY(c.l)}
+              stroke={color}
+              strokeWidth="1.2"
+            />
+            <rect
+              x={cx - bodyWidth / 2}
+              y={topBody}
+              width={bodyWidth}
+              height={bodyH}
+              fill={color}
+            />
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export default function Home() {
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [assets, setAssets] = useState<MarketAsset[]>([]);
+  const [chores, setChores] = useState<ChoreItem[]>([]);
+  const [txLogs, setTxLogs] = useState<TxLog[]>([]);
+
+  // Auth form
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [isRegister, setIsRegister] = useState(true);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  // Banking & P2P state
+  const [recipientUid, setRecipientUid] = useState("");
+  const [sendAmount, setSendAmount] = useState("");
+  const [savingsAmount, setSavingsAmount] = useState("");
+  const [loanAmount, setLoanAmount] = useState("");
+  const [bankMsg, setBankMsg] = useState("");
+
+  // Chores state
+  const [choreTitle, setChoreTitle] = useState("");
+  const [choreReward, setChoreReward] = useState("");
+
+  // Market trade & chart view state
+  const [tradeShares, setTradeShares] = useState<Record<string, string>>({});
+  const [chartMode, setChartMode] = useState<"line" | "candles">("candles");
+  const [autoTick, setAutoTick] = useState(true);
+
+  // CEO / Admin controls state
+  const [amounts, setAmounts] = useState<Record<string, string>>({});
+  const [newSymbol, setNewSymbol] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newPrice, setNewPrice] = useState("");
+  const [customPrices, setCustomPrices] = useState<Record<string, string>>({});
+
+  const assetsRef = useRef<MarketAsset[]>([]);
+  assetsRef.current = assets;
+
+  useEffect(() => {
+    let unsubProfile: (() => void) | undefined;
+
+    const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
+      setUser(currentUser);
+      if (unsubProfile) unsubProfile();
+
+      if (currentUser) {
+        const userRef = doc(db, "users", currentUser.uid);
+        const snap = await getDoc(userRef);
+
+        if (!snap.exists()) {
+          await setDoc(userRef, {
+            email: currentUser.email || "",
+            balance: 0,
+            savingsBalance: 0,
+            loanDebt: 0,
+            isAdmin: false,
+            frozen: false,
+            portfolio: {},
+          });
+        }
+
+        unsubProfile = onSnapshot(userRef, (docSnap) => {
+          if (docSnap.exists()) {
+            setProfile({ uid: docSnap.id, ...(docSnap.data() as Omit<UserProfile, "uid">) });
+          }
+        });
+      } else {
+        setProfile(null);
+      }
+      setLoading(false);
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubProfile) unsubProfile();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setAllUsers([]);
+      setAssets([]);
+      setChores([]);
+      setTxLogs([]);
+      return;
+    }
+
+    const unsubUsers = onSnapshot(collection(db, "users"), (snapshot) => {
+      setAllUsers(
+        snapshot.docs.map((d) => ({
+          uid: d.id,
+          ...(d.data() as Omit<UserProfile, "uid">),
+        }))
+      );
+    });
+
+    const unsubAssets = onSnapshot(collection(db, "market"), (snapshot) => {
+      setAssets(
+        snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MarketAsset, "id">),
+        }))
+      );
+    });
+
+    const unsubChores = onSnapshot(collection(db, "chores"), (snapshot) => {
+      setChores(
+        snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ChoreItem, "id">),
+        }))
+      );
+    });
+
+    const txQuery = query(
+      collection(db, "transactions"),
+      orderBy("createdAt", "desc"),
+      limit(15)
+    );
+    const unsubTx = onSnapshot(txQuery, (snapshot) => {
+      setTxLogs(
+        snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<TxLog, "id">),
+        }))
+      );
+    });
+
+    return () => {
+      unsubUsers();
+      unsubAssets();
+      unsubChores();
+      unsubTx();
+    };
+  }, [user]);
+
+  // Automatic market tick every 4 seconds
+  useEffect(() => {
+    if (!user || !autoTick) return;
+
+    const timer = setInterval(async () => {
+      const currentAssets = assetsRef.current;
+      if (currentAssets.length === 0) return;
+
+      const target = currentAssets[Math.floor(Math.random() * currentAssets.length)];
+      const baseHistory =
+        target.history && target.history.length > 0
+          ? target.history
+          : makeSeedHistory(target.price);
+
+      const prevPrice = target.price;
+      const driftPct = (Math.random() - 0.49) * 0.035;
+      const nextPrice = Math.max(0.01, Number((prevPrice * (1 + driftPct)).toFixed(2)));
+      const wickHigh = Number(
+        (Math.max(prevPrice, nextPrice) * (1 + Math.random() * 0.012)).toFixed(2)
+      );
+      const wickLow = Math.max(
+        0.01,
+        Number((Math.min(prevPrice, nextPrice) * (1 - Math.random() * 0.012)).toFixed(2))
+      );
+
+      const nextCandle: CandlePoint = {
+        o: prevPrice,
+        h: wickHigh,
+        l: wickLow,
+        c: nextPrice,
+      };
+
+      const trimmedHistory = [...baseHistory.slice(-29), nextCandle];
+
+      try {
+        await updateDoc(doc(db, "market", target.id), {
+          price: nextPrice,
+          history: trimmedHistory,
+        });
+      } catch {
+        // Ignore transient write conflicts during rapid ticks
+      }
+    }, 4000);
+
+    return () => clearInterval(timer);
+  }, [user, autoTick]);
+
+  async function logTx(text: string) {
+    await addDoc(collection(db, "transactions"), {
+      text,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError("");
+    try {
+      if (isRegister) {
+        await createUserWithEmailAndPassword(auth, email, password);
+      } else {
+        await signInWithEmailAndPassword(auth, email, password);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Authentication failed");
+    }
+  }
+
+  // Chores actions
+  async function handleCreateChore(e: React.FormEvent) {
+    e.preventDefault();
+    const reward = Number(choreReward);
+    if (!choreTitle.trim() || reward <= 0 || isNaN(reward)) return;
+
+    await addDoc(collection(db, "chores"), {
+      title: choreTitle.trim(),
+      reward,
+      status: "open",
+    });
+    setChoreTitle("");
+    setChoreReward("");
+  }
+
+  async function handleSubmitChore(chore: ChoreItem) {
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen. Cannot submit chores.");
+
+    await updateDoc(doc(db, "chores", chore.id), {
+      status: "pending",
+      claimedByUid: profile.uid,
+      claimedByEmail: profile.email,
+    });
+    setBankMsg(`Submitted "${chore.title}" for approval.`);
+  }
+
+  async function handleApproveChore(chore: ChoreItem) {
+    if (!chore.claimedByUid) return;
+
+    await updateDoc(doc(db, "users", chore.claimedByUid), {
+      balance: increment(chore.reward),
+    });
+    await deleteDoc(doc(db, "chores", chore.id));
+    await logTx(
+      `[CHORE PAID] ${chore.claimedByEmail} earned $${chore.reward.toLocaleString()} for "${chore.title}"`
+    );
+  }
+
+  async function handleRejectChore(chore: ChoreItem) {
+    await updateDoc(doc(db, "chores", chore.id), {
+      status: "open",
+      claimedByUid: "",
+      claimedByEmail: "",
+    });
+  }
+
+  // P2P Transfer
+  async function handleSendMoney(e: React.FormEvent) {
+    e.preventDefault();
+    setBankMsg("");
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen. Transfers blocked.");
+
+    const amt = Number(sendAmount);
+    if (!recipientUid) return setBankMsg("Pick someone to send money to.");
+    if (amt <= 0 || isNaN(amt)) return setBankMsg("Enter a valid amount.");
+    if (amt > profile.balance) return setBankMsg("Not enough cash.");
+
+    const target = allUsers.find((u) => u.uid === recipientUid);
+    if (!target) return setBankMsg("Recipient not found.");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const senderRef = doc(db, "users", profile.uid);
+        const receiverRef = doc(db, "users", recipientUid);
+        const senderSnap = await tx.get(senderRef);
+        const receiverSnap = await tx.get(receiverRef);
+
+        if (!senderSnap.exists() || !receiverSnap.exists()) {
+          throw new Error("User record missing");
+        }
+        if (senderSnap.data().frozen) throw new Error("Account frozen");
+        if ((senderSnap.data().balance ?? 0) < amt) {
+          throw new Error("Insufficient funds");
+        }
+
+        tx.update(senderRef, { balance: increment(-amt) });
+        tx.update(receiverRef, { balance: increment(amt) });
+      });
+
+      await logTx(`${profile.email} sent $${amt.toLocaleString()} to ${target.email}`);
+      setSendAmount("");
+      setBankMsg(`Sent $${amt.toLocaleString()} to ${target.email}`);
+    } catch (err: unknown) {
+      setBankMsg(err instanceof Error ? err.message : "Transfer failed");
+    }
+  }
+
+  // Savings
+  async function handleSavings(mode: "deposit" | "withdraw") {
+    setBankMsg("");
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen.");
+
+    const amt = Number(savingsAmount);
+    if (amt <= 0 || isNaN(amt)) return setBankMsg("Enter a valid savings amount.");
+
+    if (mode === "deposit") {
+      if (amt > profile.balance) return setBankMsg("Not enough cash to deposit.");
+      await updateDoc(doc(db, "users", profile.uid), {
+        balance: increment(-amt),
+        savingsBalance: increment(amt),
+      });
+      await logTx(`${profile.email} deposited $${amt.toLocaleString()} to savings`);
+      setBankMsg(`Moved $${amt.toLocaleString()} to savings.`);
+    } else {
+      if (amt > profile.savingsBalance) return setBankMsg("Not enough in savings.");
+      await updateDoc(doc(db, "users", profile.uid), {
+        savingsBalance: increment(-amt),
+        balance: increment(amt),
+      });
+      await logTx(`${profile.email} withdrew $${amt.toLocaleString()} from savings`);
+      setBankMsg(`Withdrew $${amt.toLocaleString()} from savings.`);
+    }
+    setSavingsAmount("");
+  }
+
+  // Loans
+  async function handleLoan(mode: "borrow" | "repay") {
+    setBankMsg("");
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen.");
+
+    const amt = Number(loanAmount);
+    if (amt <= 0 || isNaN(amt)) return setBankMsg("Enter a valid loan amount.");
+
+    if (mode === "borrow") {
+      const debtAdded = Math.round(amt * 1.1);
+      await updateDoc(doc(db, "users", profile.uid), {
+        balance: increment(amt),
+        loanDebt: increment(debtAdded),
+      });
+      await logTx(
+        `${profile.email} borrowed $${amt.toLocaleString()} (added $${debtAdded.toLocaleString()} debt)`
+      );
+      setBankMsg(`Borrowed $${amt.toLocaleString()} (+10% fee = $${debtAdded.toLocaleString()} debt).`);
+    } else {
+      if (profile.loanDebt <= 0) return setBankMsg("You have no debt to pay off.");
+      const payAmt = Math.min(amt, profile.loanDebt);
+      if (payAmt > profile.balance) return setBankMsg("Not enough cash to repay.");
+
+      await updateDoc(doc(db, "users", profile.uid), {
+        balance: increment(-payAmt),
+        loanDebt: increment(-payAmt),
+      });
+      await logTx(`${profile.email} repaid $${payAmt.toLocaleString()} of loan debt`);
+      setBankMsg(`Paid off $${payAmt.toLocaleString()} of debt.`);
+    }
+    setLoanAmount("");
+  }
+
+  // Buy / Sell Market Asset
+  async function handleTrade(asset: MarketAsset, side: "buy" | "sell") {
+    setBankMsg("");
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen. Trading locked.");
+
+    const qty = Number(tradeShares[asset.id] || 0);
+    if (qty <= 0 || isNaN(qty)) return setBankMsg("Enter a valid share quantity.");
+
+    const totalCost = Number((qty * asset.price).toFixed(2));
+    const currentOwned = profile.portfolio?.[asset.symbol] ?? 0;
+
+    if (side === "buy") {
+      if (totalCost > profile.balance) return setBankMsg("Not enough cash to buy.");
+      await updateDoc(doc(db, "users", profile.uid), {
+        balance: increment(-totalCost),
+        [`portfolio.${asset.symbol}`]: increment(qty),
+      });
+      await logTx(
+        `${profile.email} bought ${qty} ${asset.symbol} @ $${asset.price.toLocaleString()} ($${totalCost.toLocaleString()})`
+      );
+      setBankMsg(`Bought ${qty} ${asset.symbol} for $${totalCost.toLocaleString()}.`);
+    } else {
+      if (qty > currentOwned) return setBankMsg(`You only own ${currentOwned} ${asset.symbol}.`);
+      await updateDoc(doc(db, "users", profile.uid), {
+        balance: increment(totalCost),
+        [`portfolio.${asset.symbol}`]: increment(-qty),
+      });
+      await logTx(
+        `${profile.email} sold ${qty} ${asset.symbol} @ $${asset.price.toLocaleString()} ($${totalCost.toLocaleString()})`
+      );
+      setBankMsg(`Sold ${qty} ${asset.symbol} for $${totalCost.toLocaleString()}.`);
+    }
+    setTradeShares((prev) => ({ ...prev, [asset.id]: "" }));
+  }
+
+  // CEO Market Controls
+  async function handleCreateAsset(e: React.FormEvent) {
+    e.preventDefault();
+    const sym = newSymbol.trim().toUpperCase();
+    const price = Number(newPrice);
+    if (!sym || !newName.trim() || price <= 0 || isNaN(price)) return;
+
+    await setDoc(doc(db, "market", sym), {
+      symbol: sym,
+      name: newName.trim(),
+      price,
+      history: makeSeedHistory(price),
+    });
+    await logTx(`[CEO MARKET] Listed ${newName.trim()} ($${sym}) @ $${price}`);
+    setNewSymbol("");
+    setNewName("");
+    setNewPrice("");
+  }
+
+  async function applyRiggedMove(
+    asset: MarketAsset,
+    nextPriceRaw: number,
+    label: string
+  ) {
+    const nextPrice = Math.max(0.01, Number(nextPriceRaw.toFixed(2)));
+    const baseHistory =
+      asset.history && asset.history.length > 0
+        ? asset.history
+        : makeSeedHistory(asset.price);
+    const prevPrice = asset.price;
+    const candle: CandlePoint = {
+      o: prevPrice,
+      h: Number(Math.max(prevPrice, nextPrice).toFixed(2)),
+      l: Math.max(0.01, Number(Math.min(prevPrice, nextPrice).toFixed(2))),
+      c: nextPrice,
+    };
+
+    await updateDoc(doc(db, "market", asset.id), {
+      price: nextPrice,
+      history: [...baseHistory.slice(-29), candle],
+    });
+    await logTx(`[CEO RIG] ${asset.symbol} ${label} -> $${nextPrice.toLocaleString()}`);
+  }
+
+  async function setExactAssetPrice(asset: MarketAsset) {
+    const val = Number(customPrices[asset.id]);
+    if (val <= 0 || isNaN(val)) return;
+    await applyRiggedMove(asset, val, `SET TO $${val.toLocaleString()}`);
+    setCustomPrices((prev) => ({ ...prev, [asset.id]: "" }));
+  }
+
+  // CEO User Controls
+  async function adjustField(
+    targetUid: string,
+    field: "balance" | "savingsBalance" | "loanDebt",
+    delta: number
+  ) {
+    if (!delta || isNaN(delta)) return;
+    await updateDoc(doc(db, "users", targetUid), {
+      [field]: increment(delta),
+    });
+  }
+
+  async function setExactBalance(targetUid: string, exact: number) {
+    if (isNaN(exact)) return;
+    await updateDoc(doc(db, "users", targetUid), {
+      balance: exact,
+    });
+  }
+
+  async function toggleFreeze(targetUid: string, currentFrozen?: boolean) {
+    await updateDoc(doc(db, "users", targetUid), {
+      frozen: !currentFrozen,
+    });
+  }
+
+  if (loading) {
+    return <main className="min-h-screen flex items-center justify-center">Loading...</main>;
+  }
+
+  if (!user) {
+    return (
+      <main className="min-h-screen flex items-center justify-center p-6">
+        <form onSubmit={handleSubmit} className="w-full max-w-sm space-y-4 border p-6 rounded-lg">
+          <h1 className="text-xl font-bold">
+            {isRegister ? "Create Account" : "Sign In"}
+          </h1>
+          <input
+            type="email"
+            placeholder="Email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="w-full border p-2 rounded text-black bg-white"
+            required
+          />
+          <input
+            type="password"
+            placeholder="Password (6+ chars)"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="w-full border p-2 rounded text-black bg-white"
+            required
+          />
+          {error && <p className="text-red-500 text-sm">{error}</p>}
+          <button
+            type="submit"
+            className="w-full bg-blue-600 text-white py-2 rounded font-medium"
+          >
+            {isRegister ? "Sign Up ($0 Start)" : "Log In"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsRegister(!isRegister)}
+            className="w-full text-sm underline"
+          >
+            {isRegister ? "Already have an account? Log in" : "Need an account? Sign up"}
+          </button>
+        </form>
+      </main>
+    );
+  }
+
+  const otherUsers = allUsers.filter((u) => u.uid !== profile?.uid);
+  const portfolioValue = assets.reduce((sum, asset) => {
+    const qty = profile?.portfolio?.[asset.symbol] ?? 0;
+    return sum + qty * asset.price;
+  }, 0);
+
+  return (
+    <main className="min-h-screen p-6 max-w-3xl mx-auto space-y-6">
+      <div className="flex items-center justify-between border-b pb-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-bold">Virtual Economy</h1>
+            {profile?.isAdmin && (
+              <span className="text-xs bg-amber-500 text-black font-bold px-2 py-0.5 rounded">
+                CEO / GOD MODE
+              </span>
+            )}
+          </div>
+          <p className="text-sm opacity-75">{profile?.email}</p>
+        </div>
+        <button
+          onClick={() => signOut(auth)}
+          className="border px-3 py-1 rounded text-sm"
+        >
+          Sign Out
+        </button>
+      </div>
+
+      {profile?.frozen && (
+        <div className="bg-red-950 border border-red-500 text-red-200 p-4 rounded-lg text-sm">
+          Your account is currently frozen by the CEO. Outgoing transfers, banking, and trades are locked.
+        </div>
+      )}
+
+      {/* Personal Wallet */}
+      <div className="border rounded-lg p-6 space-y-2">
+        <p className="text-sm opacity-75">Cash Balance</p>
+        <p className="text-3xl font-bold">${(profile?.balance ?? 0).toLocaleString()}</p>
+        <p className="text-xs opacity-75">
+          Savings: ${(profile?.savingsBalance ?? 0).toLocaleString()} • Portfolio: $
+          {portfolioValue.toLocaleString()} • Loan Debt: $
+          {(profile?.loanDebt ?? 0).toLocaleString()}
+        </p>
+      </div>
+
+      {bankMsg && (
+        <div className="border border-blue-500/50 bg-blue-950/40 text-blue-200 px-4 py-2 rounded text-sm">
+          {bankMsg}
+        </div>
+      )}
+
+      {/* P2P Transfers, Savings & Loans */}
+      <div className="grid md:grid-cols-3 gap-4">
+        <form onSubmit={handleSendMoney} className="border rounded-lg p-4 space-y-3">
+          <h2 className="font-bold text-sm">Send Money (P2P)</h2>
+          <select
+            value={recipientUid}
+            onChange={(e) => setRecipientUid(e.target.value)}
+            className="w-full border p-2 rounded text-sm text-black bg-white"
+          >
+            <option value="">Select player...</option>
+            {otherUsers.map((u) => (
+              <option key={u.uid} value={u.uid}>
+                {u.email}
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            placeholder="Amount ($)"
+            value={sendAmount}
+            onChange={(e) => setSendAmount(e.target.value)}
+            className="w-full border p-2 rounded text-sm text-black bg-white"
+          />
+          <button
+            type="submit"
+            disabled={profile?.frozen}
+            className="w-full bg-emerald-600 disabled:opacity-40 text-white py-2 rounded text-sm font-medium"
+          >
+            Send Cash
+          </button>
+        </form>
+
+        <div className="border rounded-lg p-4 space-y-3">
+          <h2 className="font-bold text-sm">Savings Vault</h2>
+          <p className="text-xs opacity-75">
+            Stored: ${(profile?.savingsBalance ?? 0).toLocaleString()}
+          </p>
+          <input
+            type="number"
+            placeholder="Amount ($)"
+            value={savingsAmount}
+            onChange={(e) => setSavingsAmount(e.target.value)}
+            className="w-full border p-2 rounded text-sm text-black bg-white"
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={profile?.frozen}
+              onClick={() => handleSavings("deposit")}
+              className="flex-1 bg-blue-600 disabled:opacity-40 text-white py-2 rounded text-xs font-medium"
+            >
+              Deposit
+            </button>
+            <button
+              type="button"
+              disabled={profile?.frozen}
+              onClick={() => handleSavings("withdraw")}
+              className="flex-1 border disabled:opacity-40 py-2 rounded text-xs font-medium"
+            >
+              Withdraw
+            </button>
+          </div>
+        </div>
+
+        <div className="border rounded-lg p-4 space-y-3">
+          <h2 className="font-bold text-sm">Loans (10% Fee)</h2>
+          <p className="text-xs opacity-75">
+            Debt: ${(profile?.loanDebt ?? 0).toLocaleString()}
+          </p>
+          <input
+            type="number"
+            placeholder="Amount ($)"
+            value={loanAmount}
+            onChange={(e) => setLoanAmount(e.target.value)}
+            className="w-full border p-2 rounded text-sm text-black bg-white"
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={profile?.frozen}
+              onClick={() => handleLoan("borrow")}
+              className="flex-1 bg-amber-600 disabled:opacity-40 text-white py-2 rounded text-xs font-medium"
+            >
+              Borrow
+            </button>
+            <button
+              type="button"
+              disabled={profile?.frozen}
+              onClick={() => handleLoan("repay")}
+              className="flex-1 border disabled:opacity-40 py-2 rounded text-xs font-medium"
+            >
+              Repay
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Chores / Bounties Board */}
+      <section className="border rounded-lg p-5 space-y-4">
+        <div>
+          <h2 className="font-bold">Chores & Bounties</h2>
+          <p className="text-xs opacity-75">
+            Complete tasks for cash payouts approved by the CEO.
+          </p>
+        </div>
+
+        {profile?.isAdmin && (
+          <form onSubmit={handleCreateChore} className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              placeholder="Chore title (e.g. Wash dishes)"
+              value={choreTitle}
+              onChange={(e) => setChoreTitle(e.target.value)}
+              className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+              required
+            />
+            <input
+              type="number"
+              placeholder="Payout ($)"
+              value={choreReward}
+              onChange={(e) => setChoreReward(e.target.value)}
+              className="border p-1.5 rounded text-xs text-black bg-white w-28"
+              required
+            />
+            <button
+              type="submit"
+              className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
+            >
+              + Post Chore
+            </button>
+          </form>
+        )}
+
+        {chores.length === 0 ? (
+          <p className="text-xs opacity-60">No chores posted right now.</p>
+        ) : (
+          <div className="space-y-2">
+            {chores.map((chore) => (
+              <div
+                key={chore.id}
+                className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
+              >
+                <div>
+                  <p className="text-sm font-semibold">
+                    {chore.title}{" "}
+                    <span className="text-emerald-400 font-bold">
+                      +${chore.reward.toLocaleString()}
+                    </span>
+                  </p>
+                  <p className="text-xs opacity-75">
+                    {chore.status === "open"
+                      ? "Available"
+                      : `Pending approval from ${chore.claimedByEmail}`}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {chore.status === "open" && (
+                    <button
+                      disabled={profile?.frozen}
+                      onClick={() => handleSubmitChore(chore)}
+                      className="bg-blue-600 disabled:opacity-40 text-white text-xs px-3 py-1.5 rounded font-medium"
+                    >
+                      Mark Done
+                    </button>
+                  )}
+
+                  {profile?.isAdmin && chore.status === "pending" && (
+                    <>
+                      <button
+                        onClick={() => handleApproveChore(chore)}
+                        className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Approve & Pay
+                      </button>
+                      <button
+                        onClick={() => handleRejectChore(chore)}
+                        className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Reject
+                      </button>
+                    </>
+                  )}
+
+                  {profile?.isAdmin && (
+                    <button
+                      onClick={() => deleteDoc(doc(db, "chores", chore.id))}
+                      className="text-xs opacity-60 hover:opacity-100 px-1.5"
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Live Market Exchange */}
+      <section className="border rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-bold">Live Market Exchange</h2>
+            <p className="text-xs opacity-75">
+              Auto-ticks every 4s • Holdings Value: ${portfolioValue.toLocaleString()}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setChartMode("candles")}
+              className={`text-xs px-2.5 py-1 rounded border ${
+                chartMode === "candles" ? "bg-white text-black font-bold" : ""
+              }`}
+            >
+              Candles
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartMode("line")}
+              className={`text-xs px-2.5 py-1 rounded border ${
+                chartMode === "line" ? "bg-white text-black font-bold" : ""
+              }`}
+            >
+              Line
+            </button>
+            {profile?.isAdmin && (
+              <button
+                type="button"
+                onClick={() => setAutoTick((v) => !v)}
+                className={`text-xs px-2.5 py-1 rounded font-medium ${
+                  autoTick ? "bg-emerald-700 text-white" : "bg-zinc-700 text-white"
+                }`}
+              >
+                Auto-Tick: {autoTick ? "ON" : "OFF"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {assets.length === 0 ? (
+          <p className="text-xs opacity-60">
+            No coins or stocks listed yet. {profile?.isAdmin && "List one in CEO Rigging below."}
+          </p>
+        ) : (
+          <div className="space-y-4">
+            {assets.map((asset) => {
+              const owned = profile?.portfolio?.[asset.symbol] ?? 0;
+              const hist =
+                asset.history && asset.history.length > 0
+                  ? asset.history
+                  : makeSeedHistory(asset.price);
+              const openRef = hist[0]?.c ?? asset.price;
+              const pctChange =
+                openRef > 0 ? (((asset.price - openRef) / openRef) * 100).toFixed(1) : "0.0";
+              const isPos = Number(pctChange) >= 0;
+
+              return (
+                <div
+                  key={asset.id}
+                  className="border rounded-lg p-4 space-y-3 bg-white/5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-sm">
+                        {asset.symbol}{" "}
+                        <span className="font-normal opacity-75">({asset.name})</span>
+                      </p>
+                      <p className="text-xs opacity-85">
+                        Price:{" "}
+                        <span className="font-bold">${asset.price.toLocaleString()}</span>{" "}
+                        <span className={isPos ? "text-emerald-400" : "text-rose-400"}>
+                          ({isPos ? `+${pctChange}%` : `${pctChange}%`})
+                        </span>{" "}
+                        • Owned: {owned} (${(owned * asset.price).toLocaleString()})
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        placeholder="Qty"
+                        value={tradeShares[asset.id] || ""}
+                        onChange={(e) =>
+                          setTradeShares((prev) => ({ ...prev, [asset.id]: e.target.value }))
+                        }
+                        className="border p-1.5 rounded text-xs text-black bg-white w-20"
+                      />
+                      <button
+                        disabled={profile?.frozen}
+                        onClick={() => handleTrade(asset, "buy")}
+                        className="bg-emerald-600 disabled:opacity-40 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Buy
+                      </button>
+                      <button
+                        disabled={profile?.frozen}
+                        onClick={() => handleTrade(asset, "sell")}
+                        className="bg-rose-600 disabled:opacity-40 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Sell
+                      </button>
+                    </div>
+                  </div>
+
+                  <AssetChart history={hist} mode={chartMode} />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Live Transaction Feed */}
+      <section className="border rounded-lg p-4 space-y-2">
+        <h2 className="font-bold text-sm">Live Activity Feed</h2>
+        {txLogs.length === 0 ? (
+          <p className="text-xs opacity-60">No transactions yet.</p>
+        ) : (
+          <ul className="space-y-1 text-xs opacity-85">
+            {txLogs.map((tx) => (
+              <li key={tx.id} className="border-b border-white/10 pb-1">
+                {tx.text}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {/* CEO God Mode Panel */}
+      {profile?.isAdmin && (
+        <section className="border border-amber-500/50 rounded-lg p-6 space-y-6">
+          <div>
+            <h2 className="text-lg font-bold text-amber-400">
+              CEO Central Bank & Universal Market Rigging
+            </h2>
+            <p className="text-xs opacity-75">
+              Rig ANY coin on the exchange—even ones you didn&apos;t create—and control player balances.
+            </p>
+          </div>
+
+          <div className="space-y-3 border-b border-white/10 pb-6">
+            <h3 className="text-sm font-bold text-amber-300">List & Rig Any Ticker</h3>
+            <form onSubmit={handleCreateAsset} className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                placeholder="Ticker (e.g. MULA)"
+                value={newSymbol}
+                onChange={(e) => setNewSymbol(e.target.value)}
+                className="border p-1.5 rounded text-xs text-black bg-white w-36"
+                required
+              />
+              <input
+                type="text"
+                placeholder="Name (e.g. Mula Coin)"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                className="border p-1.5 rounded text-xs text-black bg-white w-44"
+                required
+              />
+              <input
+                type="number"
+                step="0.01"
+                placeholder="Start Price ($)"
+                value={newPrice}
+                onChange={(e) => setNewPrice(e.target.value)}
+                className="border p-1.5 rounded text-xs text-black bg-white w-32"
+                required
+              />
+              <button
+                type="submit"
+                className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
+              >
+                + List Coin
+              </button>
+            </form>
+
+            <div className="space-y-2">
+              {assets.map((asset) => (
+                <div
+                  key={asset.id}
+                  className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
+                >
+                  <p className="text-xs font-bold">
+                    {asset.symbol}: ${asset.price.toLocaleString()}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        applyRiggedMove(asset, asset.price * 1.25, "PUMPED +25%")
+                      }
+                      className="bg-emerald-600 text-white text-xs px-2.5 py-1 rounded"
+                    >
+                      +25% Pump
+                    </button>
+                    <button
+                      onClick={() =>
+                        applyRiggedMove(asset, asset.price * 0.75, "DUMPED -25%")
+                      }
+                      className="bg-rose-600 text-white text-xs px-2.5 py-1 rounded"
+                    >
+                      -25% Dump
+                    </button>
+                    <button
+                      onClick={() =>
+                        applyRiggedMove(asset, asset.price * 0.1, "RUG PULLED -90%")
+                      }
+                      className="bg-red-900 border border-red-500 text-white text-xs px-2.5 py-1 rounded font-bold"
+                    >
+                      Rug Pull (-90%)
+                    </button>
+                    <input
+                      type="number"
+                      step="0.01"
+                      placeholder="Exact $"
+                      value={customPrices[asset.id] || ""}
+                      onChange={(e) =>
+                        setCustomPrices((prev) => ({ ...prev, [asset.id]: e.target.value }))
+                      }
+                      className="border p-1 rounded text-xs text-black bg-white w-20"
+                    />
+                    <button
+                      onClick={() => setExactAssetPrice(asset)}
+                      className="border text-xs px-2 py-1 rounded"
+                    >
+                      Set
+                    </button>
+                    <button
+                      onClick={() => deleteDoc(doc(db, "market", asset.id))}
+                      className="text-xs opacity-60 hover:opacity-100 px-1.5"
+                    >
+                      Delist
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <h3 className="text-sm font-bold text-amber-300">Player Accounts</h3>
+            {allUsers.map((u) => {
+              const val = Number(amounts[u.uid] || 0);
+              return (
+                <div
+                  key={u.uid}
+                  className="border rounded-lg p-4 space-y-3 bg-white/5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-semibold">
+                        {u.email}{" "}
+                        {u.isAdmin && (
+                          <span className="text-xs text-amber-400">(CEO)</span>
+                        )}
+                        {u.frozen && (
+                          <span className="text-xs text-red-400 ml-2">[FROZEN]</span>
+                        )}
+                      </p>
+                      <p className="text-xs opacity-75">
+                        Cash: ${u.balance.toLocaleString()} • Savings: $
+                        {u.savingsBalance.toLocaleString()} • Debt: $
+                        {u.loanDebt.toLocaleString()}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => toggleFreeze(u.uid, u.frozen)}
+                      className={`text-xs px-3 py-1 rounded font-medium ${
+                        u.frozen
+                          ? "bg-emerald-600 text-white"
+                          : "bg-red-600 text-white"
+                      }`}
+                    >
+                      {u.frozen ? "Unfreeze" : "Freeze Account"}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="number"
+                      placeholder="Amount ($)"
+                      value={amounts[u.uid] || ""}
+                      onChange={(e) =>
+                        setAmounts((prev) => ({ ...prev, [u.uid]: e.target.value }))
+                      }
+                      className="border p-1.5 rounded text-sm text-black bg-white w-32"
+                    />
+                    <button
+                      onClick={() => adjustField(u.uid, "balance", val)}
+                      className="bg-emerald-600 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      + Cash
+                    </button>
+                    <button
+                      onClick={() => adjustField(u.uid, "balance", -val)}
+                      className="bg-rose-600 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      - Cash
+                    </button>
+                    <button
+                      onClick={() => setExactBalance(u.uid, val)}
+                      className="border text-xs px-3 py-2 rounded"
+                    >
+                      Set Cash
+                    </button>
+                    <button
+                      onClick={() => adjustField(u.uid, "savingsBalance", val)}
+                      className="bg-blue-600 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      + Savings
+                    </button>
+                    <button
+                      onClick={() => adjustField(u.uid, "savingsBalance", -val)}
+                      className="bg-sky-800 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      - Savings
+                    </button>
+                    <button
+                      onClick={() => adjustField(u.uid, "loanDebt", val)}
+                      className="bg-amber-600 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      + Debt
+                    </button>
+                    <button
+                      onClick={() => adjustField(u.uid, "loanDebt", -val)}
+                      className="bg-orange-800 text-white text-xs px-3 py-2 rounded font-medium"
+                    >
+                      - Debt
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </main>
+  );
+}
