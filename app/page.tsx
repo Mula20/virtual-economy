@@ -24,12 +24,19 @@ import {
   orderBy,
   limit,
   serverTimestamp,
+  writeBatch,
 } from "firebase/firestore";
 
 interface InventoryEntry {
   name: string;
   description?: string;
   count: number;
+  perkType?: "none" | "debt_relief" | "cash_bonus";
+  perkValue?: number;
+}
+
+interface PortfolioMetaEntry {
+  avgPrice: number;
 }
 
 interface UserProfile {
@@ -41,6 +48,7 @@ interface UserProfile {
   isAdmin: boolean;
   frozen?: boolean;
   portfolio?: Record<string, number>;
+  portfolioMeta?: Record<string, PortfolioMetaEntry>;
   inventory?: Record<string, InventoryEntry>;
 }
 
@@ -50,6 +58,8 @@ interface ShopItem {
   description?: string;
   price: number;
   stock: number; // -1 means unlimited
+  perkType?: "none" | "debt_relief" | "cash_bonus";
+  perkValue?: number;
 }
 
 interface CandlePoint {
@@ -80,6 +90,36 @@ interface TxLog {
   id: string;
   text: string;
   createdAt?: { seconds: number };
+}
+
+type TabKey = "dashboard" | "crypto" | "shop" | "leaderboard";
+type FeedFilter = "all" | "bank" | "crypto" | "shop" | "chores";
+
+function fmtMoney(val: number): string {
+  const safe = Number.isFinite(val) ? val : 0;
+  const rounded = Math.round(safe * 100) / 100;
+  const hasCents = Math.abs(rounded % 1) > 0.001;
+  return `$${rounded.toLocaleString(undefined, {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function classifyTx(text: string): Exclude<FeedFilter, "all"> {
+  const upper = text.toUpperCase();
+  if (upper.includes("[CHORE")) return "chores";
+  if (upper.includes("[SHOP]") || upper.includes("[REDEEMED]") || upper.includes("BOUGHT \"")) {
+    return "shop";
+  }
+  if (
+    upper.includes("[CEO CRYPTO]") ||
+    upper.includes("[CEO RIG]") ||
+    upper.includes(" BOUGHT ") ||
+    upper.includes(" SOLD ")
+  ) {
+    return "crypto";
+  }
+  return "bank";
 }
 
 function makeSeedHistory(startPrice: number): CandlePoint[] {
@@ -209,8 +249,12 @@ export default function Home() {
   const [shopItems, setShopItems] = useState<ShopItem[]>([]);
   const [txLogs, setTxLogs] = useState<TxLog[]>([]);
 
-  // Navigation tab
-  const [activeTab, setActiveTab] = useState<"dashboard" | "crypto" | "shop">("dashboard");
+  // Navigation & feed filter
+  const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
+  const [feedFilter, setFeedFilter] = useState<FeedFilter>("all");
+
+  // Two-step confirmation key for risky actions
+  const [armedAction, setArmedAction] = useState<string | null>(null);
 
   // Auth form
   const [email, setEmail] = useState("");
@@ -224,6 +268,7 @@ export default function Home() {
   const [sendAmount, setSendAmount] = useState("");
   const [savingsAmount, setSavingsAmount] = useState("");
   const [loanAmount, setLoanAmount] = useState("");
+  const [interestPct, setInterestPct] = useState("5");
   const [bankMsg, setBankMsg] = useState("");
 
   // Chores state
@@ -234,7 +279,9 @@ export default function Home() {
   const [itemName, setItemName] = useState("");
   const [itemDesc, setItemDesc] = useState("");
   const [itemPrice, setItemPrice] = useState("");
-  const [itemStock, setItemStock] = useState(""); // empty = unlimited
+  const [itemStock, setItemStock] = useState("");
+  const [itemPerkType, setItemPerkType] = useState<"none" | "debt_relief" | "cash_bonus">("none");
+  const [itemPerkValue, setItemPerkValue] = useState("");
 
   // Crypto market trade & chart view state
   const [tradeShares, setTradeShares] = useState<Record<string, string>>({});
@@ -250,6 +297,22 @@ export default function Home() {
 
   const assetsRef = useRef<MarketAsset[]>([]);
   assetsRef.current = assets;
+
+  // Auto-clear armed confirmation after 4 seconds
+  useEffect(() => {
+    if (!armedAction) return;
+    const t = setTimeout(() => setArmedAction(null), 4000);
+    return () => clearTimeout(t);
+  }, [armedAction]);
+
+  function runWithConfirm(key: string, fn: () => void | Promise<void>) {
+    if (armedAction === key) {
+      setArmedAction(null);
+      void fn();
+    } else {
+      setArmedAction(key);
+    }
+  }
 
   useEffect(() => {
     let unsubProfile: (() => void) | undefined;
@@ -271,6 +334,7 @@ export default function Home() {
             isAdmin: false,
             frozen: false,
             portfolio: {},
+            portfolioMeta: {},
             inventory: {},
           });
         }
@@ -341,7 +405,7 @@ export default function Home() {
     const txQuery = query(
       collection(db, "transactions"),
       orderBy("createdAt", "desc"),
-      limit(15)
+      limit(30)
     );
     const unsubTx = onSnapshot(txQuery, (snapshot) => {
       setTxLogs(
@@ -464,7 +528,7 @@ export default function Home() {
     });
     await deleteDoc(doc(db, "chores", chore.id));
     await logTx(
-      `[CHORE PAID] ${chore.claimedByEmail} earned $${chore.reward.toLocaleString()} for "${chore.title}"`
+      `[CHORE PAID] ${chore.claimedByEmail} earned ${fmtMoney(chore.reward)} for "${chore.title}"`
     );
   }
 
@@ -476,11 +540,48 @@ export default function Home() {
     });
   }
 
+  // CEO Pay Savings Interest across all accounts with savings
+  async function handlePaySavingsInterest() {
+    setBankMsg("");
+    const pct = Number(interestPct);
+    if (!pct || isNaN(pct) || pct <= 0 || pct > 100) {
+      return setBankMsg("Enter a valid interest rate between 1 and 100%.");
+    }
+
+    const batch = writeBatch(db);
+    let payouts = 0;
+
+    for (const u of allUsers) {
+      const sav = Number(u.savingsBalance ?? 0);
+      if (sav > 0) {
+        const bonus = Number(((sav * pct) / 100).toFixed(2));
+        if (bonus > 0) {
+          batch.update(doc(db, "users", u.uid), {
+            savingsBalance: Number((sav + bonus).toFixed(2)),
+          });
+          payouts += 1;
+        }
+      }
+    }
+
+    if (payouts === 0) {
+      return setBankMsg("No players currently have savings to earn interest on.");
+    }
+
+    await batch.commit();
+    await logTx(
+      `[SAVINGS INTEREST] Paid ${pct}% interest to ${payouts} savings account${payouts === 1 ? "" : "s"}`
+    );
+    setBankMsg(`Paid ${pct}% savings interest to ${payouts} account${payouts === 1 ? "" : "s"}.`);
+  }
+
   // Item Shop actions
   async function handleCreateShopItem(e: React.FormEvent) {
     e.preventDefault();
     const price = Number(itemPrice);
     const parsedStock = itemStock.trim() === "" ? -1 : Number(itemStock);
+    const perkVal = itemPerkType === "none" ? 0 : Math.max(0, Number(itemPerkValue || 0));
+
     if (!itemName.trim() || price <= 0 || isNaN(price)) return;
     if (parsedStock !== -1 && (isNaN(parsedStock) || parsedStock < 0)) return;
 
@@ -489,12 +590,16 @@ export default function Home() {
       description: itemDesc.trim(),
       price: Number(price.toFixed(2)),
       stock: parsedStock === -1 ? -1 : Math.floor(parsedStock),
+      perkType: itemPerkType,
+      perkValue: perkVal,
     });
-    await logTx(`[SHOP] Listed "${itemName.trim()}" for $${price.toLocaleString()}`);
+    await logTx(`[SHOP] Listed "${itemName.trim()}" for ${fmtMoney(price)}`);
     setItemName("");
     setItemDesc("");
     setItemPrice("");
     setItemStock("");
+    setItemPerkType("none");
+    setItemPerkValue("");
   }
 
   async function handleRestockItem(item: ShopItem, delta: number) {
@@ -538,6 +643,8 @@ export default function Home() {
             name: itemData.name,
             description: itemData.description || "",
             count: prevCount + 1,
+            perkType: itemData.perkType || "none",
+            perkValue: Number(itemData.perkValue ?? 0),
           },
         });
 
@@ -546,9 +653,7 @@ export default function Home() {
         }
       });
 
-      await logTx(
-        `${profile.email} bought "${item.name}" for $${item.price.toLocaleString()}`
-      );
+      await logTx(`${profile.email} bought "${item.name}" for ${fmtMoney(item.price)}`);
       setBankMsg(`Bought "${item.name}"! Check your Inventory below.`);
     } catch (err: unknown) {
       setBankMsg(err instanceof Error ? err.message : "Purchase failed.");
@@ -560,22 +665,40 @@ export default function Home() {
     if (!profile) return;
     if (entry.count <= 0) return;
 
+    const perkType = entry.perkType || "none";
+    const perkValue = Number(entry.perkValue ?? 0);
+    let perkSummary = "";
+
     try {
       await runTransaction(db, async (tx) => {
         const userRef = doc(db, "users", profile.uid);
         const snap = await tx.get(userRef);
         if (!snap.exists()) throw new Error("Account not found.");
 
-        const curCount = Number(snap.data().inventory?.[itemId]?.count ?? 0);
+        const data = snap.data();
+        const curCount = Number(data.inventory?.[itemId]?.count ?? 0);
         if (curCount <= 0) throw new Error("No items left to redeem.");
 
-        tx.update(userRef, {
+        const updates: Record<string, unknown> = {
           [`inventory.${itemId}.count`]: curCount - 1,
-        });
+        };
+
+        if (perkType === "debt_relief" && perkValue > 0) {
+          const curDebt = Number(data.loanDebt ?? 0);
+          const cleared = Math.min(curDebt, perkValue);
+          updates.loanDebt = Number((curDebt - cleared).toFixed(2));
+          perkSummary = ` (cleared ${fmtMoney(cleared)} loan debt)`;
+        } else if (perkType === "cash_bonus" && perkValue > 0) {
+          const curCash = Number(data.balance ?? 0);
+          updates.balance = Number((curCash + perkValue).toFixed(2));
+          perkSummary = ` (+${fmtMoney(perkValue)} cash bonus)`;
+        }
+
+        tx.update(userRef, updates);
       });
 
-      await logTx(`[REDEEMED] ${profile.email} redeemed "${entry.name}"`);
-      setBankMsg(`Redeemed "${entry.name}"!`);
+      await logTx(`[REDEEMED] ${profile.email} redeemed "${entry.name}"${perkSummary}`);
+      setBankMsg(`Redeemed "${entry.name}"${perkSummary}!`);
     } catch (err: unknown) {
       setBankMsg(err instanceof Error ? err.message : "Could not redeem item.");
     }
@@ -615,9 +738,9 @@ export default function Home() {
         tx.update(receiverRef, { balance: increment(amt) });
       });
 
-      await logTx(`${profile.email} sent $${amt.toLocaleString()} to ${target.email}`);
+      await logTx(`${profile.email} sent ${fmtMoney(amt)} to ${target.email}`);
       setSendAmount("");
-      setBankMsg(`Sent $${amt.toLocaleString()} to ${target.email}`);
+      setBankMsg(`Sent ${fmtMoney(amt)} to ${target.email}`);
     } catch (err: unknown) {
       setBankMsg(err instanceof Error ? err.message : "Transfer failed");
     }
@@ -638,16 +761,16 @@ export default function Home() {
         balance: increment(-amt),
         savingsBalance: increment(amt),
       });
-      await logTx(`${profile.email} deposited $${amt.toLocaleString()} to savings`);
-      setBankMsg(`Moved $${amt.toLocaleString()} to savings.`);
+      await logTx(`${profile.email} deposited ${fmtMoney(amt)} to savings`);
+      setBankMsg(`Moved ${fmtMoney(amt)} to savings.`);
     } else {
       if (amt > profile.savingsBalance) return setBankMsg("Not enough in savings.");
       await updateDoc(doc(db, "users", profile.uid), {
         savingsBalance: increment(-amt),
         balance: increment(amt),
       });
-      await logTx(`${profile.email} withdrew $${amt.toLocaleString()} from savings`);
-      setBankMsg(`Withdrew $${amt.toLocaleString()} from savings.`);
+      await logTx(`${profile.email} withdrew ${fmtMoney(amt)} from savings`);
+      setBankMsg(`Withdrew ${fmtMoney(amt)} from savings.`);
     }
     setSavingsAmount("");
   }
@@ -668,9 +791,9 @@ export default function Home() {
         loanDebt: increment(debtAdded),
       });
       await logTx(
-        `${profile.email} borrowed $${amt.toLocaleString()} (added $${debtAdded.toLocaleString()} debt)`
+        `${profile.email} borrowed ${fmtMoney(amt)} (added ${fmtMoney(debtAdded)} debt)`
       );
-      setBankMsg(`Borrowed $${amt.toLocaleString()} (+10% fee = $${debtAdded.toLocaleString()} debt).`);
+      setBankMsg(`Borrowed ${fmtMoney(amt)} (+10% fee = ${fmtMoney(debtAdded)} debt).`);
     } else {
       if (profile.loanDebt <= 0) return setBankMsg("You have no debt to pay off.");
       const payAmt = Math.min(amt, profile.loanDebt);
@@ -680,8 +803,8 @@ export default function Home() {
         balance: increment(-payAmt),
         loanDebt: increment(-payAmt),
       });
-      await logTx(`${profile.email} repaid $${payAmt.toLocaleString()} of loan debt`);
-      setBankMsg(`Paid off $${payAmt.toLocaleString()} of debt.`);
+      await logTx(`${profile.email} repaid ${fmtMoney(payAmt)} of loan debt`);
+      setBankMsg(`Paid off ${fmtMoney(payAmt)} of debt.`);
     }
     setLoanAmount("");
   }
@@ -705,7 +828,7 @@ export default function Home() {
     }));
   }
 
-  // Buy / Sell Crypto Asset (atomic transaction)
+  // Buy / Sell Crypto Asset (atomic transaction + weighted avg buy price)
   async function handleTrade(asset: MarketAsset, side: "buy" | "sell") {
     setBankMsg("");
     if (!profile) return;
@@ -729,30 +852,44 @@ export default function Home() {
 
         const currentCash = Number(data.balance ?? 0);
         const currentOwned = Number(data.portfolio?.[asset.symbol] ?? 0);
+        const prevAvg = Number(data.portfolioMeta?.[asset.symbol]?.avgPrice ?? asset.price);
 
         if (side === "buy") {
           if (totalCost > currentCash) throw new Error("Not enough cash to buy.");
+          const nextOwned = Number((currentOwned + qty).toFixed(4));
+          const nextAvg =
+            nextOwned > 0
+              ? Number(
+                  ((currentOwned * prevAvg + qty * asset.price) / nextOwned).toFixed(2)
+                )
+              : asset.price;
+
           tx.update(userRef, {
             balance: Number((currentCash - totalCost).toFixed(2)),
-            [`portfolio.${asset.symbol}`]: Number((currentOwned + qty).toFixed(4)),
+            [`portfolio.${asset.symbol}`]: nextOwned,
+            [`portfolioMeta.${asset.symbol}.avgPrice`]: nextAvg,
           });
         } else {
           if (qty > currentOwned + 0.00001) {
             throw new Error(`You only own ${currentOwned} ${asset.symbol}.`);
           }
           const remaining = Math.max(0, Number((currentOwned - qty).toFixed(4)));
-          tx.update(userRef, {
+          const updates: Record<string, unknown> = {
             balance: Number((currentCash + totalCost).toFixed(2)),
             [`portfolio.${asset.symbol}`]: remaining,
-          });
+          };
+          if (remaining === 0) {
+            updates[`portfolioMeta.${asset.symbol}.avgPrice`] = asset.price;
+          }
+          tx.update(userRef, updates);
         }
       });
 
       await logTx(
-        `${profile.email} ${side === "buy" ? "bought" : "sold"} ${qty} ${asset.symbol} @ $${asset.price.toLocaleString()} ($${totalCost.toLocaleString()})`
+        `${profile.email} ${side === "buy" ? "bought" : "sold"} ${qty} ${asset.symbol} @ ${fmtMoney(asset.price)} (${fmtMoney(totalCost)})`
       );
       setBankMsg(
-        `${side === "buy" ? "Bought" : "Sold"} ${qty} ${asset.symbol} for $${totalCost.toLocaleString()}.`
+        `${side === "buy" ? "Bought" : "Sold"} ${qty} ${asset.symbol} for ${fmtMoney(totalCost)}.`
       );
       setTradeShares((prev) => ({ ...prev, [asset.id]: "" }));
     } catch (err: unknown) {
@@ -773,7 +910,7 @@ export default function Home() {
       price,
       history: makeSeedHistory(price),
     });
-    await logTx(`[CEO CRYPTO] Listed ${newName.trim()} ($${sym}) @ $${price}`);
+    await logTx(`[CEO CRYPTO] Listed ${newName.trim()} ($${sym}) @ ${fmtMoney(price)}`);
     setNewSymbol("");
     setNewName("");
     setNewPrice("");
@@ -801,13 +938,20 @@ export default function Home() {
       price: nextPrice,
       history: [...baseHistory.slice(-29), candle],
     });
-    await logTx(`[CEO RIG] ${asset.symbol} ${label} -> $${nextPrice.toLocaleString()}`);
+    await logTx(`[CEO RIG] ${asset.symbol} ${label} -> ${fmtMoney(nextPrice)}`);
+  }
+
+  async function handleResetChart(asset: MarketAsset) {
+    await updateDoc(doc(db, "market", asset.id), {
+      history: makeSeedHistory(asset.price),
+    });
+    setBankMsg(`Reset chart history for $${asset.symbol}.`);
   }
 
   async function setExactAssetPrice(asset: MarketAsset) {
     const val = Number(customPrices[asset.id]);
     if (val <= 0 || isNaN(val)) return;
-    await applyRiggedMove(asset, val, `SET TO $${val.toLocaleString()}`);
+    await applyRiggedMove(asset, val, `SET TO ${fmtMoney(val)}`);
     setCustomPrices((prev) => ({ ...prev, [asset.id]: "" }));
   }
 
@@ -882,27 +1026,40 @@ export default function Home() {
     );
   }
 
+  const calcPortfolioValue = (u?: UserProfile | null) =>
+    Number(
+      assets
+        .reduce((sum, asset) => {
+          const qty = u?.portfolio?.[asset.symbol] ?? 0;
+          return sum + qty * asset.price;
+        }, 0)
+        .toFixed(2)
+    );
+
+  const calcNetWorth = (u?: UserProfile | null) =>
+    Number(
+      (
+        (u?.balance ?? 0) +
+        (u?.savingsBalance ?? 0) +
+        calcPortfolioValue(u) -
+        (u?.loanDebt ?? 0)
+      ).toFixed(2)
+    );
+
   const otherUsers = allUsers.filter((u) => u.uid !== profile?.uid);
-  const portfolioValue = Number(
-    assets
-      .reduce((sum, asset) => {
-        const qty = profile?.portfolio?.[asset.symbol] ?? 0;
-        return sum + qty * asset.price;
-      }, 0)
-      .toFixed(2)
-  );
-  const netWorth = Number(
-    (
-      (profile?.balance ?? 0) +
-      (profile?.savingsBalance ?? 0) +
-      portfolioValue -
-      (profile?.loanDebt ?? 0)
-    ).toFixed(2)
-  );
+  const portfolioValue = calcPortfolioValue(profile);
+  const netWorth = calcNetWorth(profile);
 
   const ownedInventory = Object.entries(profile?.inventory ?? {}).filter(
     ([, entry]) => (entry?.count ?? 0) > 0
   );
+
+  const rankedUsers = [...allUsers].sort((a, b) => calcNetWorth(b) - calcNetWorth(a));
+
+  const visibleTxLogs =
+    feedFilter === "all"
+      ? txLogs
+      : txLogs.filter((tx) => classifyTx(tx.text) === feedFilter);
 
   return (
     <main className="min-h-screen p-6 max-w-3xl mx-auto space-y-6">
@@ -950,7 +1107,7 @@ export default function Home() {
           }`}
         >
           <span>Crypto Market</span>
-          <span className="text-xs opacity-80">(${portfolioValue.toLocaleString()})</span>
+          <span className="text-xs opacity-80">({fmtMoney(portfolioValue)})</span>
         </button>
         <button
           type="button"
@@ -963,6 +1120,17 @@ export default function Home() {
         >
           <span>Item Shop</span>
           <span className="text-xs opacity-80">({shopItems.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("leaderboard")}
+          className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
+            activeTab === "leaderboard"
+              ? "bg-blue-500 text-white"
+              : "border border-white/20 hover:bg-white/10"
+          }`}
+        >
+          Leaderboard
         </button>
       </nav>
 
@@ -977,17 +1145,16 @@ export default function Home() {
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
             <p className="text-sm opacity-75">Cash Balance</p>
-            <p className="text-3xl font-bold">${(profile?.balance ?? 0).toLocaleString()}</p>
+            <p className="text-3xl font-bold">{fmtMoney(profile?.balance ?? 0)}</p>
           </div>
           <div className="text-right">
             <p className="text-xs opacity-60">Net Worth</p>
-            <p className="text-base font-semibold">${netWorth.toLocaleString()}</p>
+            <p className="text-base font-semibold">{fmtMoney(netWorth)}</p>
           </div>
         </div>
         <p className="text-xs opacity-75">
-          Savings: ${(profile?.savingsBalance ?? 0).toLocaleString()} • Crypto Portfolio: $
-          {portfolioValue.toLocaleString()} • Loan Debt: $
-          {(profile?.loanDebt ?? 0).toLocaleString()}
+          Savings: {fmtMoney(profile?.savingsBalance ?? 0)} • Crypto Portfolio:{" "}
+          {fmtMoney(portfolioValue)} • Loan Debt: {fmtMoney(profile?.loanDebt ?? 0)}
         </p>
       </div>
 
@@ -1018,6 +1185,7 @@ export default function Home() {
               </select>
               <input
                 type="number"
+                step="any"
                 placeholder="Amount ($)"
                 value={sendAmount}
                 onChange={(e) => setSendAmount(e.target.value)}
@@ -1035,10 +1203,11 @@ export default function Home() {
             <div className="border rounded-lg p-4 space-y-3">
               <h2 className="font-bold text-sm">Savings Vault</h2>
               <p className="text-xs opacity-75">
-                Stored: ${(profile?.savingsBalance ?? 0).toLocaleString()}
+                Stored: {fmtMoney(profile?.savingsBalance ?? 0)}
               </p>
               <input
                 type="number"
+                step="any"
                 placeholder="Amount ($)"
                 value={savingsAmount}
                 onChange={(e) => setSavingsAmount(e.target.value)}
@@ -1067,10 +1236,11 @@ export default function Home() {
             <div className="border rounded-lg p-4 space-y-3">
               <h2 className="font-bold text-sm">Loans (10% Fee)</h2>
               <p className="text-xs opacity-75">
-                Debt: ${(profile?.loanDebt ?? 0).toLocaleString()}
+                Debt: {fmtMoney(profile?.loanDebt ?? 0)}
               </p>
               <input
                 type="number"
+                step="any"
                 placeholder="Amount ($)"
                 value={loanAmount}
                 onChange={(e) => setLoanAmount(e.target.value)}
@@ -1094,41 +1264,6 @@ export default function Home() {
                   Repay
                 </button>
               </div>
-            </div>
-          </div>
-
-          {/* Quick Crypto & Shop Shortcuts */}
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div className="border rounded-lg p-4 flex items-center justify-between gap-3 bg-white/5">
-              <div>
-                <h2 className="font-bold text-sm">Crypto Market</h2>
-                <p className="text-xs opacity-75">
-                  {assets.length} coin{assets.length === 1 ? "" : "s"} • ${portfolioValue.toLocaleString()}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab("crypto")}
-                className="bg-emerald-600 text-white text-xs font-semibold px-3.5 py-2 rounded"
-              >
-                Trade →
-              </button>
-            </div>
-
-            <div className="border rounded-lg p-4 flex items-center justify-between gap-3 bg-white/5">
-              <div>
-                <h2 className="font-bold text-sm">Item Shop</h2>
-                <p className="text-xs opacity-75">
-                  {shopItems.length} item{shopItems.length === 1 ? "" : "s"} available
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab("shop")}
-                className="bg-amber-500 text-black text-xs font-semibold px-3.5 py-2 rounded"
-              >
-                Browse →
-              </button>
             </div>
           </div>
 
@@ -1181,7 +1316,7 @@ export default function Home() {
                       <p className="text-sm font-semibold">
                         {chore.title}{" "}
                         <span className="text-emerald-400 font-bold">
-                          +${chore.reward.toLocaleString()}
+                          +{fmtMoney(chore.reward)}
                         </span>
                       </p>
                       <p className="text-xs opacity-75">
@@ -1221,10 +1356,18 @@ export default function Home() {
 
                       {profile?.isAdmin && (
                         <button
-                          onClick={() => deleteDoc(doc(db, "chores", chore.id))}
-                          className="text-xs opacity-60 hover:opacity-100 px-1.5"
+                          onClick={() =>
+                            runWithConfirm(`del-chore-${chore.id}`, () =>
+                              deleteDoc(doc(db, "chores", chore.id))
+                            )
+                          }
+                          className={`text-xs px-2 py-1 rounded ${
+                            armedAction === `del-chore-${chore.id}`
+                              ? "bg-rose-600 text-white font-bold"
+                              : "opacity-60 hover:opacity-100"
+                          }`}
                         >
-                          Delete
+                          {armedAction === `del-chore-${chore.id}` ? "Confirm?" : "Delete"}
                         </button>
                       )}
                     </div>
@@ -1234,14 +1377,33 @@ export default function Home() {
             )}
           </section>
 
-          {/* Live Transaction Feed */}
-          <section className="border rounded-lg p-4 space-y-2">
-            <h2 className="font-bold text-sm">Live Activity Feed</h2>
-            {txLogs.length === 0 ? (
-              <p className="text-xs opacity-60">No transactions yet.</p>
+          {/* Filterable Live Transaction Feed */}
+          <section className="border rounded-lg p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-bold text-sm">Live Activity Feed</h2>
+              <div className="flex flex-wrap gap-1">
+                {(["all", "bank", "crypto", "shop", "chores"] as FeedFilter[]).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setFeedFilter(f)}
+                    className={`text-[11px] px-2 py-0.5 rounded capitalize border ${
+                      feedFilter === f
+                        ? "bg-white text-black font-bold"
+                        : "border-white/15 opacity-75 hover:opacity-100"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {visibleTxLogs.length === 0 ? (
+              <p className="text-xs opacity-60">No activity in this filter.</p>
             ) : (
               <ul className="space-y-1 text-xs opacity-85">
-                {txLogs.map((tx) => (
+                {visibleTxLogs.slice(0, 15).map((tx) => (
                   <li key={tx.id} className="border-b border-white/10 pb-1">
                     {tx.text}
                   </li>
@@ -1250,21 +1412,49 @@ export default function Home() {
             )}
           </section>
 
-          {/* CEO Player Controls */}
+          {/* CEO Player Controls & Savings Interest */}
           {profile?.isAdmin && (
-            <section className="border border-amber-500/50 rounded-lg p-6 space-y-4">
+            <section className="border border-amber-500/50 rounded-lg p-6 space-y-5">
               <div>
                 <h2 className="text-lg font-bold text-amber-400">
                   CEO Central Bank — Player Accounts
                 </h2>
                 <p className="text-xs opacity-75">
-                  Adjust cash, savings, debt, or freeze any player account.
+                  Pay savings interest, adjust balances, or freeze player accounts.
                 </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-4">
+                <span className="text-xs font-semibold text-amber-300">Savings Interest:</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  placeholder="%"
+                  value={interestPct}
+                  onChange={(e) => setInterestPct(e.target.value)}
+                  className="border p-1.5 rounded text-xs text-black bg-white w-20"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    runWithConfirm("pay-interest", handlePaySavingsInterest)
+                  }
+                  className={`text-xs px-3 py-1.5 rounded font-bold ${
+                    armedAction === "pay-interest"
+                      ? "bg-rose-600 text-white"
+                      : "bg-amber-500 text-black"
+                  }`}
+                >
+                  {armedAction === "pay-interest"
+                    ? `Confirm ${interestPct}% Payout?`
+                    : "Pay Interest to All"}
+                </button>
               </div>
 
               <div className="space-y-4">
                 {allUsers.map((u) => {
                   const val = Number(amounts[u.uid] || 0);
+                  const freezeKey = `freeze-${u.uid}`;
                   return (
                     <div
                       key={u.uid}
@@ -1282,20 +1472,31 @@ export default function Home() {
                             )}
                           </p>
                           <p className="text-xs opacity-75">
-                            Cash: ${u.balance.toLocaleString()} • Savings: $
-                            {u.savingsBalance.toLocaleString()} • Debt: $
-                            {u.loanDebt.toLocaleString()}
+                            Cash: {fmtMoney(u.balance)} • Savings:{" "}
+                            {fmtMoney(u.savingsBalance)} • Debt: {fmtMoney(u.loanDebt)}
                           </p>
                         </div>
                         <button
-                          onClick={() => toggleFreeze(u.uid, u.frozen)}
+                          onClick={() =>
+                            runWithConfirm(freezeKey, () =>
+                              toggleFreeze(u.uid, u.frozen)
+                            )
+                          }
                           className={`text-xs px-3 py-1 rounded font-medium ${
-                            u.frozen
+                            armedAction === freezeKey
+                              ? "bg-amber-400 text-black font-bold"
+                              : u.frozen
                               ? "bg-emerald-600 text-white"
                               : "bg-red-600 text-white"
                           }`}
                         >
-                          {u.frozen ? "Unfreeze" : "Freeze Account"}
+                          {armedAction === freezeKey
+                            ? u.frozen
+                              ? "Confirm Unfreeze?"
+                              : "Confirm Freeze?"
+                            : u.frozen
+                            ? "Unfreeze"
+                            : "Freeze Account"}
                         </button>
                       </div>
 
@@ -1369,7 +1570,7 @@ export default function Home() {
               <div>
                 <h2 className="font-bold text-lg">Live Crypto Exchange</h2>
                 <p className="text-xs opacity-75">
-                  Auto-ticks every 4s • Portfolio Value: ${portfolioValue.toLocaleString()}
+                  Auto-ticks every 4s • Portfolio Value: {fmtMoney(portfolioValue)}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1415,6 +1616,13 @@ export default function Home() {
                 {assets.map((asset) => {
                   const owned = Number((profile?.portfolio?.[asset.symbol] ?? 0).toFixed(4));
                   const ownedValue = Number((owned * asset.price).toFixed(2));
+                  const avgBuy = profile?.portfolioMeta?.[asset.symbol]?.avgPrice;
+                  const costBasis = owned > 0 && avgBuy ? owned * avgBuy : 0;
+                  const unrealizedPnl = owned > 0 && avgBuy ? ownedValue - costBasis : 0;
+                  const unrealizedPct =
+                    costBasis > 0 ? ((unrealizedPnl / costBasis) * 100).toFixed(1) : "0.0";
+                  const pnlUp = unrealizedPnl >= 0;
+
                   const hist =
                     asset.history && asset.history.length > 0
                       ? asset.history
@@ -1438,7 +1646,7 @@ export default function Home() {
                       className="border rounded-lg p-4 space-y-3 bg-white/5"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
+                        <div className="space-y-0.5">
                           <p className="font-bold text-base">
                             ${asset.symbol}{" "}
                             <span className="font-normal text-sm opacity-75">
@@ -1447,20 +1655,31 @@ export default function Home() {
                           </p>
                           <p className="text-xs opacity-85">
                             Price:{" "}
-                            <span className="font-bold">
-                              ${asset.price.toLocaleString()}
-                            </span>{" "}
+                            <span className="font-bold">{fmtMoney(asset.price)}</span>{" "}
                             <span className={isPos ? "text-emerald-400" : "text-rose-400"}>
                               ({isPos ? `+${pctChange}%` : `${pctChange}%`})
                             </span>
                           </p>
-                          <p className="text-xs opacity-75 mt-0.5">
+                          <p className="text-xs opacity-75">
                             Holdings:{" "}
                             <span className="font-semibold">
                               {owned} {asset.symbol}
                             </span>{" "}
-                            (${ownedValue.toLocaleString()})
+                            ({fmtMoney(ownedValue)})
                           </p>
+                          {owned > 0 && avgBuy && (
+                            <p className="text-xs opacity-80">
+                              Avg Buy: {fmtMoney(avgBuy)} • P&amp;L:{" "}
+                              <span
+                                className={
+                                  pnlUp ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"
+                                }
+                              >
+                                {pnlUp ? "+" : ""}
+                                {fmtMoney(unrealizedPnl)} ({pnlUp ? `+${unrealizedPct}%` : `${unrealizedPct}%`})
+                              </span>
+                            </p>
+                          )}
                         </div>
 
                         <div className="space-y-1.5">
@@ -1531,7 +1750,7 @@ export default function Home() {
                           {orderEst > 0 && (
                             <p className="text-[11px] opacity-75">
                               Order value:{" "}
-                              <span className="font-semibold">${orderEst.toLocaleString()}</span>
+                              <span className="font-semibold">{fmtMoney(orderEst)}</span>
                             </p>
                           )}
                         </div>
@@ -1553,7 +1772,7 @@ export default function Home() {
                   CEO Crypto Market Rigging
                 </h2>
                 <p className="text-xs opacity-75">
-                  List new coins, pump/dump prices, or set exact values on the exchange.
+                  List new coins, pump/dump prices, reset charts, or set exact values.
                 </p>
               </div>
 
@@ -1592,67 +1811,91 @@ export default function Home() {
               </form>
 
               <div className="space-y-2">
-                {assets.map((asset) => (
-                  <div
-                    key={asset.id}
-                    className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
-                  >
-                    <p className="text-xs font-bold">
-                      ${asset.symbol}: ${asset.price.toLocaleString()}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        onClick={() =>
-                          applyRiggedMove(asset, asset.price * 1.25, "PUMPED +25%")
-                        }
-                        className="bg-emerald-600 text-white text-xs px-2.5 py-1 rounded"
-                      >
-                        +25% Pump
-                      </button>
-                      <button
-                        onClick={() =>
-                          applyRiggedMove(asset, asset.price * 0.75, "DUMPED -25%")
-                        }
-                        className="bg-rose-600 text-white text-xs px-2.5 py-1 rounded"
-                      >
-                        -25% Dump
-                      </button>
-                      <button
-                        onClick={() =>
-                          applyRiggedMove(asset, asset.price * 0.1, "RUG PULLED -90%")
-                        }
-                        className="bg-red-900 border border-red-500 text-white text-xs px-2.5 py-1 rounded font-bold"
-                      >
-                        Rug Pull (-90%)
-                      </button>
-                      <input
-                        type="number"
-                        step="0.01"
-                        placeholder="Exact $"
-                        value={customPrices[asset.id] || ""}
-                        onChange={(e) =>
-                          setCustomPrices((prev) => ({
-                            ...prev,
-                            [asset.id]: e.target.value,
-                          }))
-                        }
-                        className="border p-1 rounded text-xs text-black bg-white w-20"
-                      />
-                      <button
-                        onClick={() => setExactAssetPrice(asset)}
-                        className="border text-xs px-2 py-1 rounded"
-                      >
-                        Set
-                      </button>
-                      <button
-                        onClick={() => deleteDoc(doc(db, "market", asset.id))}
-                        className="text-xs opacity-60 hover:opacity-100 px-1.5"
-                      >
-                        Delist
-                      </button>
+                {assets.map((asset) => {
+                  const rugKey = `rug-${asset.id}`;
+                  const delistKey = `delist-${asset.id}`;
+                  return (
+                    <div
+                      key={asset.id}
+                      className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
+                    >
+                      <p className="text-xs font-bold">
+                        ${asset.symbol}: {fmtMoney(asset.price)}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          onClick={() =>
+                            applyRiggedMove(asset, asset.price * 1.25, "PUMPED +25%")
+                          }
+                          className="bg-emerald-600 text-white text-xs px-2.5 py-1 rounded"
+                        >
+                          +25% Pump
+                        </button>
+                        <button
+                          onClick={() =>
+                            applyRiggedMove(asset, asset.price * 0.75, "DUMPED -25%")
+                          }
+                          className="bg-rose-600 text-white text-xs px-2.5 py-1 rounded"
+                        >
+                          -25% Dump
+                        </button>
+                        <button
+                          onClick={() =>
+                            runWithConfirm(rugKey, () =>
+                              applyRiggedMove(asset, asset.price * 0.1, "RUG PULLED -90%")
+                            )
+                          }
+                          className={`text-white text-xs px-2.5 py-1 rounded font-bold ${
+                            armedAction === rugKey
+                              ? "bg-amber-500 text-black"
+                              : "bg-red-900 border border-red-500"
+                          }`}
+                        >
+                          {armedAction === rugKey ? "Confirm Rug (-90%)?" : "Rug Pull (-90%)"}
+                        </button>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="Exact $"
+                          value={customPrices[asset.id] || ""}
+                          onChange={(e) =>
+                            setCustomPrices((prev) => ({
+                              ...prev,
+                              [asset.id]: e.target.value,
+                            }))
+                          }
+                          className="border p-1 rounded text-xs text-black bg-white w-20"
+                        />
+                        <button
+                          onClick={() => setExactAssetPrice(asset)}
+                          className="border text-xs px-2 py-1 rounded"
+                        >
+                          Set
+                        </button>
+                        <button
+                          onClick={() => handleResetChart(asset)}
+                          className="border text-xs px-2 py-1 rounded opacity-80 hover:opacity-100"
+                        >
+                          Reset Chart
+                        </button>
+                        <button
+                          onClick={() =>
+                            runWithConfirm(delistKey, () =>
+                              deleteDoc(doc(db, "market", asset.id))
+                            )
+                          }
+                          className={`text-xs px-1.5 py-1 rounded ${
+                            armedAction === delistKey
+                              ? "bg-rose-600 text-white font-bold"
+                              : "opacity-60 hover:opacity-100"
+                          }`}
+                        >
+                          {armedAction === delistKey ? "Confirm?" : "Delist"}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
@@ -1666,7 +1909,7 @@ export default function Home() {
             <div>
               <h2 className="font-bold text-lg">Item Shop</h2>
               <p className="text-xs opacity-75">
-                Spend your cash balance on items and perks, then redeem them from your inventory.
+                Buy items and perks with cash, then redeem them from your inventory.
               </p>
             </div>
 
@@ -1680,6 +1923,13 @@ export default function Home() {
                 {shopItems.map((item) => {
                   const soldOut = item.stock === 0;
                   const canAfford = (profile?.balance ?? 0) >= item.price;
+                  const delKey = `del-shop-${item.id}`;
+                  const perkLabel =
+                    item.perkType === "debt_relief" && (item.perkValue ?? 0) > 0
+                      ? `Perk: Clears ${fmtMoney(item.perkValue ?? 0)} loan debt on redeem`
+                      : item.perkType === "cash_bonus" && (item.perkValue ?? 0) > 0
+                      ? `Perk: Grants +${fmtMoney(item.perkValue ?? 0)} cash on redeem`
+                      : null;
 
                   return (
                     <div
@@ -1690,11 +1940,14 @@ export default function Home() {
                         <div className="flex items-baseline justify-between gap-2">
                           <h3 className="font-bold text-sm">{item.name}</h3>
                           <span className="text-emerald-400 font-bold text-sm">
-                            ${item.price.toLocaleString()}
+                            {fmtMoney(item.price)}
                           </span>
                         </div>
                         {item.description && (
                           <p className="text-xs opacity-75">{item.description}</p>
+                        )}
+                        {perkLabel && (
+                          <p className="text-[11px] text-amber-300 font-medium">{perkLabel}</p>
                         )}
                         <p className="text-[11px] opacity-60">
                           {item.stock < 0
@@ -1728,10 +1981,18 @@ export default function Home() {
                             )}
                             <button
                               type="button"
-                              onClick={() => deleteDoc(doc(db, "shop_items", item.id))}
-                              className="text-xs text-rose-400 hover:underline px-1"
+                              onClick={() =>
+                                runWithConfirm(delKey, () =>
+                                  deleteDoc(doc(db, "shop_items", item.id))
+                                )
+                              }
+                              className={`text-xs px-1.5 py-1 rounded ${
+                                armedAction === delKey
+                                  ? "bg-rose-600 text-white font-bold"
+                                  : "text-rose-400 hover:underline"
+                              }`}
                             >
-                              Delete
+                              {armedAction === delKey ? "Confirm?" : "Delete"}
                             </button>
                           </div>
                         )}
@@ -1748,7 +2009,7 @@ export default function Home() {
             <div>
               <h2 className="font-bold text-sm">My Inventory</h2>
               <p className="text-xs opacity-75">
-                Items you have purchased. Click Redeem when you want to use one.
+                Items you own. Click Redeem to use one (and trigger any attached perk).
               </p>
             </div>
 
@@ -1770,6 +2031,16 @@ export default function Home() {
                       </p>
                       {entry.description && (
                         <p className="text-xs opacity-75">{entry.description}</p>
+                      )}
+                      {entry.perkType === "debt_relief" && (entry.perkValue ?? 0) > 0 && (
+                        <p className="text-[11px] text-amber-300">
+                          Clears {fmtMoney(entry.perkValue ?? 0)} loan debt
+                        </p>
+                      )}
+                      {entry.perkType === "cash_bonus" && (entry.perkValue ?? 0) > 0 && (
+                        <p className="text-[11px] text-emerald-300">
+                          Grants +{fmtMoney(entry.perkValue ?? 0)} cash
+                        </p>
                       )}
                     </div>
                     <button
@@ -1793,25 +2064,25 @@ export default function Home() {
                   CEO Item Shop Manager
                 </h2>
                 <p className="text-xs opacity-75">
-                  Leave Stock blank for unlimited stock, or enter a number for limited stock.
+                  Leave Stock blank for unlimited stock. Optional perks trigger automatically on Redeem.
                 </p>
               </div>
 
               <form onSubmit={handleCreateShopItem} className="flex flex-wrap gap-2">
                 <input
                   type="text"
-                  placeholder="Item name (e.g. Skip a Chore)"
+                  placeholder="Item name (e.g. Debt Eraser)"
                   value={itemName}
                   onChange={(e) => setItemName(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-40"
                   required
                 />
                 <input
                   type="text"
-                  placeholder="Short description (optional)"
+                  placeholder="Description (optional)"
                   value={itemDesc}
                   onChange={(e) => setItemDesc(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-40"
                 />
                 <input
                   type="number"
@@ -1819,7 +2090,7 @@ export default function Home() {
                   placeholder="Price ($)"
                   value={itemPrice}
                   onChange={(e) => setItemPrice(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white w-28"
+                  className="border p-1.5 rounded text-xs text-black bg-white w-24"
                   required
                 />
                 <input
@@ -1828,8 +2099,33 @@ export default function Home() {
                   placeholder="Stock (blank = ∞)"
                   value={itemStock}
                   onChange={(e) => setItemStock(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white w-36"
+                  className="border p-1.5 rounded text-xs text-black bg-white w-32"
                 />
+                <select
+                  value={itemPerkType}
+                  onChange={(e) =>
+                    setItemPerkType(
+                      e.target.value as "none" | "debt_relief" | "cash_bonus"
+                    )
+                  }
+                  className="border p-1.5 rounded text-xs text-black bg-white"
+                >
+                  <option value="none">No Auto Perk</option>
+                  <option value="debt_relief">Perk: Debt Relief ($)</option>
+                  <option value="cash_bonus">Perk: Cash Bonus ($)</option>
+                </select>
+                {itemPerkType !== "none" && (
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="Perk $"
+                    value={itemPerkValue}
+                    onChange={(e) => setItemPerkValue(e.target.value)}
+                    className="border p-1.5 rounded text-xs text-black bg-white w-24"
+                    required
+                  />
+                )}
                 <button
                   type="submit"
                   className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
@@ -1840,6 +2136,59 @@ export default function Home() {
             </section>
           )}
         </>
+      )}
+
+      {/* ==================== LEADERBOARD TAB ==================== */}
+      {activeTab === "leaderboard" && (
+        <section className="border rounded-lg p-5 space-y-4">
+          <div>
+            <h2 className="font-bold text-lg">Net Worth Leaderboard</h2>
+            <p className="text-xs opacity-75">
+              Ranked by Cash + Savings + Crypto Holdings − Loan Debt.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            {rankedUsers.map((u, idx) => {
+              const uPort = calcPortfolioValue(u);
+              const uNet = calcNetWorth(u);
+              const isMe = u.uid === profile?.uid;
+
+              return (
+                <div
+                  key={u.uid}
+                  className={`border rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-2 ${
+                    isMe ? "border-blue-400/60 bg-blue-950/20" : "bg-white/5"
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-extrabold w-7 text-amber-300">
+                      #{idx + 1}
+                    </span>
+                    <div>
+                      <p className="text-sm font-semibold">
+                        {u.email}{" "}
+                        {isMe && (
+                          <span className="text-[11px] bg-blue-600 text-white px-1.5 py-0.5 rounded ml-1">
+                            You
+                          </span>
+                        )}
+                        {u.isAdmin && (
+                          <span className="text-xs text-amber-400 ml-1">(CEO)</span>
+                        )}
+                      </p>
+                      <p className="text-xs opacity-70">
+                        Cash: {fmtMoney(u.balance)} • Savings: {fmtMoney(u.savingsBalance)} •
+                        Crypto: {fmtMoney(uPort)} • Debt: {fmtMoney(u.loanDebt)}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-base font-bold text-emerald-400">{fmtMoney(uNet)}</p>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
     </main>
   );
