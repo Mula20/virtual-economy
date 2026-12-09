@@ -26,6 +26,12 @@ import {
   serverTimestamp,
 } from "firebase/firestore";
 
+interface InventoryEntry {
+  name: string;
+  description?: string;
+  count: number;
+}
+
 interface UserProfile {
   uid: string;
   email: string;
@@ -35,6 +41,15 @@ interface UserProfile {
   isAdmin: boolean;
   frozen?: boolean;
   portfolio?: Record<string, number>;
+  inventory?: Record<string, InventoryEntry>;
+}
+
+interface ShopItem {
+  id: string;
+  name: string;
+  description?: string;
+  price: number;
+  stock: number; // -1 means unlimited
 }
 
 interface CandlePoint {
@@ -191,10 +206,11 @@ export default function Home() {
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [assets, setAssets] = useState<MarketAsset[]>([]);
   const [chores, setChores] = useState<ChoreItem[]>([]);
+  const [shopItems, setShopItems] = useState<ShopItem[]>([]);
   const [txLogs, setTxLogs] = useState<TxLog[]>([]);
 
   // Navigation tab
-  const [activeTab, setActiveTab] = useState<"dashboard" | "crypto">("dashboard");
+  const [activeTab, setActiveTab] = useState<"dashboard" | "crypto" | "shop">("dashboard");
 
   // Auth form
   const [email, setEmail] = useState("");
@@ -213,6 +229,12 @@ export default function Home() {
   // Chores state
   const [choreTitle, setChoreTitle] = useState("");
   const [choreReward, setChoreReward] = useState("");
+
+  // Item Shop state
+  const [itemName, setItemName] = useState("");
+  const [itemDesc, setItemDesc] = useState("");
+  const [itemPrice, setItemPrice] = useState("");
+  const [itemStock, setItemStock] = useState(""); // empty = unlimited
 
   // Crypto market trade & chart view state
   const [tradeShares, setTradeShares] = useState<Record<string, string>>({});
@@ -249,6 +271,7 @@ export default function Home() {
             isAdmin: false,
             frozen: false,
             portfolio: {},
+            inventory: {},
           });
         }
 
@@ -274,6 +297,7 @@ export default function Home() {
       setAllUsers([]);
       setAssets([]);
       setChores([]);
+      setShopItems([]);
       setTxLogs([]);
       return;
     }
@@ -305,6 +329,15 @@ export default function Home() {
       );
     });
 
+    const unsubShop = onSnapshot(collection(db, "shop_items"), (snapshot) => {
+      setShopItems(
+        snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ShopItem, "id">),
+        }))
+      );
+    });
+
     const txQuery = query(
       collection(db, "transactions"),
       orderBy("createdAt", "desc"),
@@ -323,6 +356,7 @@ export default function Home() {
       unsubUsers();
       unsubAssets();
       unsubChores();
+      unsubShop();
       unsubTx();
     };
   }, [user]);
@@ -440,6 +474,111 @@ export default function Home() {
       claimedByUid: "",
       claimedByEmail: "",
     });
+  }
+
+  // Item Shop actions
+  async function handleCreateShopItem(e: React.FormEvent) {
+    e.preventDefault();
+    const price = Number(itemPrice);
+    const parsedStock = itemStock.trim() === "" ? -1 : Number(itemStock);
+    if (!itemName.trim() || price <= 0 || isNaN(price)) return;
+    if (parsedStock !== -1 && (isNaN(parsedStock) || parsedStock < 0)) return;
+
+    await addDoc(collection(db, "shop_items"), {
+      name: itemName.trim(),
+      description: itemDesc.trim(),
+      price: Number(price.toFixed(2)),
+      stock: parsedStock === -1 ? -1 : Math.floor(parsedStock),
+    });
+    await logTx(`[SHOP] Listed "${itemName.trim()}" for $${price.toLocaleString()}`);
+    setItemName("");
+    setItemDesc("");
+    setItemPrice("");
+    setItemStock("");
+  }
+
+  async function handleRestockItem(item: ShopItem, delta: number) {
+    if (item.stock < 0) return;
+    const nextStock = Math.max(0, item.stock + delta);
+    await updateDoc(doc(db, "shop_items", item.id), { stock: nextStock });
+  }
+
+  async function handleBuyShopItem(item: ShopItem) {
+    setBankMsg("");
+    if (!profile) return;
+    if (profile.frozen) return setBankMsg("Account frozen. Shopping locked.");
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const userRef = doc(db, "users", profile.uid);
+        const itemRef = doc(db, "shop_items", item.id);
+
+        const [userSnap, itemSnap] = await Promise.all([tx.get(userRef), tx.get(itemRef)]);
+        if (!userSnap.exists()) throw new Error("Account not found.");
+        if (!itemSnap.exists()) throw new Error("Item no longer available.");
+
+        const userData = userSnap.data();
+        const itemData = itemSnap.data();
+
+        if (userData.frozen) throw new Error("Account frozen.");
+
+        const currentCash = Number(userData.balance ?? 0);
+        const price = Number(itemData.price ?? 0);
+        const stock = Number(itemData.stock ?? -1);
+
+        if (stock === 0) throw new Error("Out of stock.");
+        if (currentCash < price) throw new Error("Not enough cash.");
+
+        const prevInv = userData.inventory?.[item.id];
+        const prevCount = Number(prevInv?.count ?? 0);
+
+        tx.update(userRef, {
+          balance: Number((currentCash - price).toFixed(2)),
+          [`inventory.${item.id}`]: {
+            name: itemData.name,
+            description: itemData.description || "",
+            count: prevCount + 1,
+          },
+        });
+
+        if (stock > 0) {
+          tx.update(itemRef, { stock: stock - 1 });
+        }
+      });
+
+      await logTx(
+        `${profile.email} bought "${item.name}" for $${item.price.toLocaleString()}`
+      );
+      setBankMsg(`Bought "${item.name}"! Check your Inventory below.`);
+    } catch (err: unknown) {
+      setBankMsg(err instanceof Error ? err.message : "Purchase failed.");
+    }
+  }
+
+  async function handleRedeemItem(itemId: string, entry: InventoryEntry) {
+    setBankMsg("");
+    if (!profile) return;
+    if (entry.count <= 0) return;
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const userRef = doc(db, "users", profile.uid);
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) throw new Error("Account not found.");
+
+        const curCount = Number(snap.data().inventory?.[itemId]?.count ?? 0);
+        if (curCount <= 0) throw new Error("No items left to redeem.");
+
+        tx.update(userRef, {
+          [`inventory.${itemId}.count`]: curCount - 1,
+        });
+      });
+
+      await logTx(`[REDEEMED] ${profile.email} redeemed "${entry.name}"`);
+      setBankMsg(`Redeemed "${entry.name}"!`);
+    } catch (err: unknown) {
+      setBankMsg(err instanceof Error ? err.message : "Could not redeem item.");
+    }
   }
 
   // P2P Transfer
@@ -761,6 +900,10 @@ export default function Home() {
     ).toFixed(2)
   );
 
+  const ownedInventory = Object.entries(profile?.inventory ?? {}).filter(
+    ([, entry]) => (entry?.count ?? 0) > 0
+  );
+
   return (
     <main className="min-h-screen p-6 max-w-3xl mx-auto space-y-6">
       {/* Header */}
@@ -785,7 +928,7 @@ export default function Home() {
       </div>
 
       {/* Navigation Tabs */}
-      <nav className="flex gap-2 border-b border-white/15 pb-3">
+      <nav className="flex flex-wrap gap-2 border-b border-white/15 pb-3">
         <button
           type="button"
           onClick={() => setActiveTab("dashboard")}
@@ -809,11 +952,23 @@ export default function Home() {
           <span>Crypto Market</span>
           <span className="text-xs opacity-80">(${portfolioValue.toLocaleString()})</span>
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("shop")}
+          className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
+            activeTab === "shop"
+              ? "bg-amber-400 text-black"
+              : "border border-white/20 hover:bg-white/10"
+          }`}
+        >
+          <span>Item Shop</span>
+          <span className="text-xs opacity-80">({shopItems.length})</span>
+        </button>
       </nav>
 
       {profile?.frozen && (
         <div className="bg-red-950 border border-red-500 text-red-200 p-4 rounded-lg text-sm">
-          Your account is currently frozen by the CEO. Outgoing transfers, banking, and trades are locked.
+          Your account is currently frozen by the CEO. Outgoing transfers, banking, trades, and shopping are locked.
         </div>
       )}
 
@@ -942,22 +1097,39 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Quick Crypto Banner */}
-          <div className="border rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 bg-white/5">
-            <div>
-              <h2 className="font-bold text-sm">Crypto Market</h2>
-              <p className="text-xs opacity-75">
-                {assets.length} coin{assets.length === 1 ? "" : "s"} listed • Your holdings: $
-                {portfolioValue.toLocaleString()}
-              </p>
+          {/* Quick Crypto & Shop Shortcuts */}
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="border rounded-lg p-4 flex items-center justify-between gap-3 bg-white/5">
+              <div>
+                <h2 className="font-bold text-sm">Crypto Market</h2>
+                <p className="text-xs opacity-75">
+                  {assets.length} coin{assets.length === 1 ? "" : "s"} • ${portfolioValue.toLocaleString()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab("crypto")}
+                className="bg-emerald-600 text-white text-xs font-semibold px-3.5 py-2 rounded"
+              >
+                Trade →
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab("crypto")}
-              className="bg-emerald-600 text-white text-xs font-semibold px-4 py-2 rounded"
-            >
-              Open Crypto Market →
-            </button>
+
+            <div className="border rounded-lg p-4 flex items-center justify-between gap-3 bg-white/5">
+              <div>
+                <h2 className="font-bold text-sm">Item Shop</h2>
+                <p className="text-xs opacity-75">
+                  {shopItems.length} item{shopItems.length === 1 ? "" : "s"} available
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab("shop")}
+                className="bg-amber-500 text-black text-xs font-semibold px-3.5 py-2 rounded"
+              >
+                Browse →
+              </button>
+            </div>
           </div>
 
           {/* Chores / Bounties Board */}
@@ -1283,7 +1455,10 @@ export default function Home() {
                             </span>
                           </p>
                           <p className="text-xs opacity-75 mt-0.5">
-                            Holdings: <span className="font-semibold">{owned} {asset.symbol}</span>{" "}
+                            Holdings:{" "}
+                            <span className="font-semibold">
+                              {owned} {asset.symbol}
+                            </span>{" "}
                             (${ownedValue.toLocaleString()})
                           </p>
                         </div>
@@ -1355,7 +1530,8 @@ export default function Home() {
 
                           {orderEst > 0 && (
                             <p className="text-[11px] opacity-75">
-                              Order value: <span className="font-semibold">${orderEst.toLocaleString()}</span>
+                              Order value:{" "}
+                              <span className="font-semibold">${orderEst.toLocaleString()}</span>
                             </p>
                           )}
                         </div>
@@ -1478,6 +1654,189 @@ export default function Home() {
                   </div>
                 ))}
               </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {/* ==================== ITEM SHOP TAB ==================== */}
+      {activeTab === "shop" && (
+        <>
+          <section className="border rounded-lg p-5 space-y-4">
+            <div>
+              <h2 className="font-bold text-lg">Item Shop</h2>
+              <p className="text-xs opacity-75">
+                Spend your cash balance on items and perks, then redeem them from your inventory.
+              </p>
+            </div>
+
+            {shopItems.length === 0 ? (
+              <p className="text-xs opacity-60">
+                No items in the shop right now.{" "}
+                {profile?.isAdmin && "Add items below as CEO."}
+              </p>
+            ) : (
+              <div className="grid sm:grid-cols-2 gap-3">
+                {shopItems.map((item) => {
+                  const soldOut = item.stock === 0;
+                  const canAfford = (profile?.balance ?? 0) >= item.price;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="border rounded-lg p-4 flex flex-col justify-between gap-3 bg-white/5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h3 className="font-bold text-sm">{item.name}</h3>
+                          <span className="text-emerald-400 font-bold text-sm">
+                            ${item.price.toLocaleString()}
+                          </span>
+                        </div>
+                        {item.description && (
+                          <p className="text-xs opacity-75">{item.description}</p>
+                        )}
+                        <p className="text-[11px] opacity-60">
+                          {item.stock < 0
+                            ? "Stock: Unlimited"
+                            : soldOut
+                            ? "Out of stock"
+                            : `Stock: ${item.stock}`}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={profile?.frozen || soldOut || !canAfford}
+                          onClick={() => handleBuyShopItem(item)}
+                          className="bg-amber-500 disabled:opacity-40 text-black text-xs font-bold px-3 py-1.5 rounded"
+                        >
+                          {soldOut ? "Sold Out" : canAfford ? "Buy Item" : "Need Cash"}
+                        </button>
+
+                        {profile?.isAdmin && (
+                          <div className="flex items-center gap-1.5">
+                            {item.stock >= 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRestockItem(item, 5)}
+                                className="border text-xs px-2 py-1 rounded hover:bg-white/10"
+                              >
+                                +5 Stock
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => deleteDoc(doc(db, "shop_items", item.id))}
+                              className="text-xs text-rose-400 hover:underline px-1"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Player Inventory */}
+          <section className="border rounded-lg p-5 space-y-3">
+            <div>
+              <h2 className="font-bold text-sm">My Inventory</h2>
+              <p className="text-xs opacity-75">
+                Items you have purchased. Click Redeem when you want to use one.
+              </p>
+            </div>
+
+            {ownedInventory.length === 0 ? (
+              <p className="text-xs opacity-60">Your inventory is empty.</p>
+            ) : (
+              <div className="space-y-2">
+                {ownedInventory.map(([itemId, entry]) => (
+                  <div
+                    key={itemId}
+                    className="border rounded p-3 flex items-center justify-between gap-2 bg-white/5"
+                  >
+                    <div>
+                      <p className="text-sm font-semibold">
+                        {entry.name}{" "}
+                        <span className="text-xs text-amber-300 font-bold">
+                          x{entry.count}
+                        </span>
+                      </p>
+                      {entry.description && (
+                        <p className="text-xs opacity-75">{entry.description}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRedeemItem(itemId, entry)}
+                      className="bg-blue-600 text-white text-xs font-medium px-3 py-1.5 rounded"
+                    >
+                      Redeem
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* CEO Shop Management */}
+          {profile?.isAdmin && (
+            <section className="border border-amber-500/50 rounded-lg p-6 space-y-3">
+              <div>
+                <h2 className="text-lg font-bold text-amber-400">
+                  CEO Item Shop Manager
+                </h2>
+                <p className="text-xs opacity-75">
+                  Leave Stock blank for unlimited stock, or enter a number for limited stock.
+                </p>
+              </div>
+
+              <form onSubmit={handleCreateShopItem} className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  placeholder="Item name (e.g. Skip a Chore)"
+                  value={itemName}
+                  onChange={(e) => setItemName(e.target.value)}
+                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+                  required
+                />
+                <input
+                  type="text"
+                  placeholder="Short description (optional)"
+                  value={itemDesc}
+                  onChange={(e) => setItemDesc(e.target.value)}
+                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  placeholder="Price ($)"
+                  value={itemPrice}
+                  onChange={(e) => setItemPrice(e.target.value)}
+                  className="border p-1.5 rounded text-xs text-black bg-white w-28"
+                  required
+                />
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Stock (blank = ∞)"
+                  value={itemStock}
+                  onChange={(e) => setItemStock(e.target.value)}
+                  className="border p-1.5 rounded text-xs text-black bg-white w-36"
+                />
+                <button
+                  type="submit"
+                  className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
+                >
+                  + Add Item
+                </button>
+              </form>
             </section>
           )}
         </>
