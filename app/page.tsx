@@ -108,7 +108,7 @@ function fmtMoney(val: number): string {
 function classifyTx(text: string): Exclude<FeedFilter, "all"> {
   const upper = text.toUpperCase();
   if (upper.includes("[CHORE")) return "chores";
-  if (upper.includes("[SHOP]") || upper.includes("[REDEEMED]") || upper.includes("BOUGHT \"")) {
+  if (upper.includes("[SHOP]") || upper.includes("[REDEEMED]") || upper.includes('BOUGHT "')) {
     return "shop";
   }
   if (
@@ -298,7 +298,6 @@ export default function Home() {
   const assetsRef = useRef<MarketAsset[]>([]);
   assetsRef.current = assets;
 
-  // Auto-clear armed confirmation after 4 seconds
   useEffect(() => {
     if (!armedAction) return;
     const t = setTimeout(() => setArmedAction(null), 4000);
@@ -425,7 +424,6 @@ export default function Home() {
     };
   }, [user]);
 
-  // Automatic market tick every 4 seconds
   useEffect(() => {
     if (!user || !autoTick) return;
 
@@ -1140,6 +1138,121 @@ export default function Home() {
         </div>
       )}
 
+      {/* Chores / Bounties Board (Always visible right on top of Balance) */}
+      <section className="border-2 border-amber-400/70 rounded-lg p-5 space-y-4 bg-amber-500/5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="font-bold text-lg text-amber-300">Chores &amp; Bounties</h2>
+            <p className="text-xs opacity-75">
+              Complete tasks for cash payouts approved by the CEO.
+            </p>
+          </div>
+          <span className="px-2.5 py-1 text-xs font-extrabold rounded bg-amber-400 text-black">
+            {chores.length} Open
+          </span>
+        </div>
+
+        {profile?.isAdmin && (
+          <form onSubmit={handleCreateChore} className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              placeholder="Chore title (e.g. Wash dishes)"
+              value={choreTitle}
+              onChange={(e) => setChoreTitle(e.target.value)}
+              className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
+              required
+            />
+            <input
+              type="number"
+              placeholder="Payout ($)"
+              value={choreReward}
+              onChange={(e) => setChoreReward(e.target.value)}
+              className="border p-1.5 rounded text-xs text-black bg-white w-28"
+              required
+            />
+            <button
+              type="submit"
+              className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
+            >
+              + Post Chore
+            </button>
+          </form>
+        )}
+
+        {chores.length === 0 ? (
+          <p className="text-xs opacity-60">No chores posted right now.</p>
+        ) : (
+          <div className="space-y-2">
+            {chores.map((chore) => (
+              <div
+                key={chore.id}
+                className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
+              >
+                <div>
+                  <p className="text-sm font-semibold">
+                    {chore.title}{" "}
+                    <span className="text-emerald-400 font-bold">
+                      +{fmtMoney(chore.reward)}
+                    </span>
+                  </p>
+                  <p className="text-xs opacity-75">
+                    {chore.status === "open"
+                      ? "Available"
+                      : `Pending approval from ${chore.claimedByEmail}`}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {chore.status === "open" && (
+                    <button
+                      disabled={profile?.frozen}
+                      onClick={() => handleSubmitChore(chore)}
+                      className="bg-blue-600 disabled:opacity-40 text-white text-xs px-3 py-1.5 rounded font-medium"
+                    >
+                      Mark Done
+                    </button>
+                  )}
+
+                  {profile?.isAdmin && chore.status === "pending" && (
+                    <>
+                      <button
+                        onClick={() => handleApproveChore(chore)}
+                        className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Approve &amp; Pay
+                      </button>
+                      <button
+                        onClick={() => handleRejectChore(chore)}
+                        className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded font-medium"
+                      >
+                        Reject
+                      </button>
+                    </>
+                  )}
+
+                  {profile?.isAdmin && (
+                    <button
+                      onClick={() =>
+                        runWithConfirm(`del-chore-${chore.id}`, () =>
+                          deleteDoc(doc(db, "chores", chore.id))
+                        )
+                      }
+                      className={`text-xs px-2 py-1 rounded ${
+                        armedAction === `del-chore-${chore.id}`
+                          ? "bg-rose-600 text-white font-bold"
+                          : "opacity-60 hover:opacity-100"
+                      }`}
+                    >
+                      {armedAction === `del-chore-${chore.id}` ? "Confirm?" : "Delete"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Personal Wallet Summary */}
       <div className="border rounded-lg p-6 space-y-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -1266,116 +1379,6 @@ export default function Home() {
               </div>
             </div>
           </div>
-
-          {/* Chores / Bounties Board */}
-          <section className="border rounded-lg p-5 space-y-4">
-            <div>
-              <h2 className="font-bold">Chores & Bounties</h2>
-              <p className="text-xs opacity-75">
-                Complete tasks for cash payouts approved by the CEO.
-              </p>
-            </div>
-
-            {profile?.isAdmin && (
-              <form onSubmit={handleCreateChore} className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  placeholder="Chore title (e.g. Wash dishes)"
-                  value={choreTitle}
-                  onChange={(e) => setChoreTitle(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white flex-1 min-w-44"
-                  required
-                />
-                <input
-                  type="number"
-                  placeholder="Payout ($)"
-                  value={choreReward}
-                  onChange={(e) => setChoreReward(e.target.value)}
-                  className="border p-1.5 rounded text-xs text-black bg-white w-28"
-                  required
-                />
-                <button
-                  type="submit"
-                  className="bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded"
-                >
-                  + Post Chore
-                </button>
-              </form>
-            )}
-
-            {chores.length === 0 ? (
-              <p className="text-xs opacity-60">No chores posted right now.</p>
-            ) : (
-              <div className="space-y-2">
-                {chores.map((chore) => (
-                  <div
-                    key={chore.id}
-                    className="border rounded p-3 flex flex-wrap items-center justify-between gap-2 bg-white/5"
-                  >
-                    <div>
-                      <p className="text-sm font-semibold">
-                        {chore.title}{" "}
-                        <span className="text-emerald-400 font-bold">
-                          +{fmtMoney(chore.reward)}
-                        </span>
-                      </p>
-                      <p className="text-xs opacity-75">
-                        {chore.status === "open"
-                          ? "Available"
-                          : `Pending approval from ${chore.claimedByEmail}`}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      {chore.status === "open" && (
-                        <button
-                          disabled={profile?.frozen}
-                          onClick={() => handleSubmitChore(chore)}
-                          className="bg-blue-600 disabled:opacity-40 text-white text-xs px-3 py-1.5 rounded font-medium"
-                        >
-                          Mark Done
-                        </button>
-                      )}
-
-                      {profile?.isAdmin && chore.status === "pending" && (
-                        <>
-                          <button
-                            onClick={() => handleApproveChore(chore)}
-                            className="bg-emerald-600 text-white text-xs px-3 py-1.5 rounded font-medium"
-                          >
-                            Approve & Pay
-                          </button>
-                          <button
-                            onClick={() => handleRejectChore(chore)}
-                            className="bg-rose-600 text-white text-xs px-3 py-1.5 rounded font-medium"
-                          >
-                            Reject
-                          </button>
-                        </>
-                      )}
-
-                      {profile?.isAdmin && (
-                        <button
-                          onClick={() =>
-                            runWithConfirm(`del-chore-${chore.id}`, () =>
-                              deleteDoc(doc(db, "chores", chore.id))
-                            )
-                          }
-                          className={`text-xs px-2 py-1 rounded ${
-                            armedAction === `del-chore-${chore.id}`
-                              ? "bg-rose-600 text-white font-bold"
-                              : "opacity-60 hover:opacity-100"
-                          }`}
-                        >
-                          {armedAction === `del-chore-${chore.id}` ? "Confirm?" : "Delete"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
 
           {/* Filterable Live Transaction Feed */}
           <section className="border rounded-lg p-4 space-y-3">
