@@ -92,7 +92,7 @@ interface TxLog {
   createdAt?: { seconds: number };
 }
 
-type TabKey = "dashboard" | "crypto" | "shop" | "leaderboard";
+type TabKey = "dashboard" | "crypto" | "shop" | "leaderboard" | "activity";
 type FeedFilter = "all" | "bank" | "crypto" | "shop" | "chores";
 
 function fmtMoney(val: number): string {
@@ -1130,6 +1130,17 @@ export default function Home() {
         >
           Leaderboard
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("activity")}
+          className={`px-4 py-2 rounded-lg text-sm font-semibold transition ${
+            activeTab === "activity"
+              ? "bg-violet-500 text-white"
+              : "border border-white/20 hover:bg-white/10"
+          }`}
+        >
+          Activity
+        </button>
       </nav>
 
       {profile?.frozen && (
@@ -1379,41 +1390,6 @@ export default function Home() {
               </div>
             </div>
           </div>
-
-          {/* Filterable Live Transaction Feed */}
-          <section className="border rounded-lg p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-bold text-sm">Live Activity Feed</h2>
-              <div className="flex flex-wrap gap-1">
-                {(["all", "bank", "crypto", "shop", "chores"] as FeedFilter[]).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFeedFilter(f)}
-                    className={`text-[11px] px-2 py-0.5 rounded capitalize border ${
-                      feedFilter === f
-                        ? "bg-white text-black font-bold"
-                        : "border-white/15 opacity-75 hover:opacity-100"
-                    }`}
-                  >
-                    {f}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {visibleTxLogs.length === 0 ? (
-              <p className="text-xs opacity-60">No activity in this filter.</p>
-            ) : (
-              <ul className="space-y-1 text-xs opacity-85">
-                {visibleTxLogs.slice(0, 15).map((tx) => (
-                  <li key={tx.id} className="border-b border-white/10 pb-1">
-                    {tx.text}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
 
           {/* CEO Player Controls & Savings Interest */}
           {profile?.isAdmin && (
@@ -2191,6 +2167,43 @@ export default function Home() {
               );
             })}
           </div>
+        </section>
+      )}
+
+      {/* ==================== ACTIVITY TAB ==================== */}
+      {activeTab === "activity" && (
+        <section className="border rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-bold text-sm">Live Activity Feed</h2>
+            <div className="flex flex-wrap gap-1">
+              {(["all", "bank", "crypto", "shop", "chores"] as FeedFilter[]).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setFeedFilter(f)}
+                  className={`text-[11px] px-2 py-0.5 rounded capitalize border ${
+                    feedFilter === f
+                      ? "bg-white text-black font-bold"
+                      : "border-white/15 opacity-75 hover:opacity-100"
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {visibleTxLogs.length === 0 ? (
+            <p className="text-xs opacity-60">No activity in this filter.</p>
+          ) : (
+            <ul className="space-y-1 text-xs opacity-85">
+              {visibleTxLogs.map((tx) => (
+                <li key={tx.id} className="border-b border-white/10 pb-1">
+                  {tx.text}
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
     </main>
